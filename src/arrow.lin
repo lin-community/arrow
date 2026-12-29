@@ -1,0 +1,132 @@
+//! `arrow` — Pure-Lin Apache Arrow columnar memory format, IPC codec, and vectorized compute core.
+//!
+//! Root facade re-exporting all submodules via explicit same-package `pub import` (`Lin 0.22.0-rc.1`):
+//! - `arrow.schema`: `DataType`, `TimeUnit`, `Field`, `Schema`, `KeyValue`, `ArrowError`, `ArrowErrorKind`
+//! - `arrow.buffer`: 64-byte-padded `Buffer`, `BufferBuilder`, LSB-first `NullBitmap`, `NullBitmapBuilder`
+//! - `arrow.array`: `ArrowArray`, typed primitive/variable/nested arrays & builders, `ConcatArrays`
+//! - `arrow.batch`: `RecordBatch` (schema validation, zero-copy `Slice`, `Project`, `Concat`)
+//! - `arrow.ipc`: Arrow IPC Stream & File wire codec (`"ARROW1"`, 8-byte aligned framing, fail-closed validation)
+//! - `arrow.compute`: `Filter`, `Take`, `Compare`, Kleene boolean ops, null-aware aggregations, `SortIndices`/`SortBatch`
+
+pub import arrow.schema {
+	ArrowError
+	ArrowErrorKind
+	DataType
+	Field
+	HasRemaining
+	IsValidUtf8
+	KeyValue
+	MAX_IPC_BATCHES
+	MAX_IPC_BODY_BYTES
+	MAX_IPC_MESSAGE_BYTES
+	MAX_IPC_ROWS_PER_BATCH
+	MAX_SCHEMA_DEPTH
+	MAX_SCHEMA_FIELDS
+	Schema
+	TimeUnit
+}
+
+pub import arrow.buffer {
+	ARROW_ALIGNMENT
+	AlignUp
+	BitCeilBytes
+	Buffer
+	BufferBuilder
+	CountSetBits
+	GetBit
+	IPC_ALIGNMENT
+	NullBitmap
+	NullBitmapBuilder
+}
+
+pub import arrow.array {
+	ArrowArray
+	BinaryArray
+	BinaryBuilder
+	BoolArray
+	BoolBuilder
+	BuildStructArray
+	ConcatArrays
+	Date32Array
+	Date32Builder
+	EmptyArray
+	Float32Array
+	Float32Builder
+	Float64Array
+	Float64Builder
+	Int16Array
+	Int16Builder
+	Int32Array
+	Int32Builder
+	Int64Array
+	Int64Builder
+	Int8Array
+	Int8Builder
+	ListArray
+	ListBuilder
+	NullArray
+	StructArray
+	TimestampArray
+	TimestampBuilder
+	UInt16Array
+	UInt16Builder
+	UInt32Array
+	UInt32Builder
+	UInt64Array
+	UInt64Builder
+	UInt8Array
+	UInt8Builder
+	Utf8Array
+	Utf8Builder
+}
+
+pub import arrow.batch { RecordBatch }
+
+pub import arrow.ipc {
+	DecodeFile
+	DecodeFileWithOptions
+	DecodeRecordBatch
+	DecodeStream
+	DecodeStreamWithOptions
+	EncodeFile
+	EncodeRecordBatch
+	EncodeStream
+	IPC_CONTINUATION
+	IPC_MAGIC
+	IPC_VERSION_V5
+	IpcOptions
+	IpcStreamData
+}
+
+pub import arrow.compute {
+	And
+	Compare
+	CompareBoolScalar
+	CompareFloat64Scalar
+	CompareInt64Scalar
+	CompareOp
+	CompareUtf8Scalar
+	CountNull
+	CountValid
+	Filter
+	FilterBatch
+	MaxFloat64
+	MaxInt64
+	MaxUtf8
+	Mean
+	MinFloat64
+	MinInt64
+	MinUtf8
+	Not
+	Or
+	SortArray
+	SortBatch
+	SortBatchByName
+	SortIndices
+	SortOptions
+	SumFloat64
+	SumInt64
+	SumUInt64
+	Take
+	TakeBatch
+}

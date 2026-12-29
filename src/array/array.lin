@@ -1,0 +1,2495 @@
+//! Apache Arrow typed columnar arrays, nested arrays (`ListArray`, `StructArray`),
+//! and unified `Array` enum with O(1) zero-copy slicing.
+
+import arrow.schema { ArrowError; ArrowErrorKind; DataType; Field; IsValidUtf8; TimeUnit }
+import arrow.buffer { BitCeilBytes; Buffer; BufferBuilder; GetBit; NullBitmap }
+
+fun ValidateValidity(validity: ?NullBitmap, len: I64) -> Unit ! ArrowError {
+	match validity {
+		.None => .Ok(.())
+		.Some(bm) => {
+			if bm.Len() != len {
+				return .Err(ArrowError.New(.InvalidArgument, "validity bitmap length does not match array length"))
+			}
+			.Ok(.())
+		}
+	}
+}
+
+fun SliceValidity(validity: ?NullBitmap, offset: I64, length: I64) -> ?NullBitmap ! ArrowError {
+	match validity {
+		.None => .Ok(.None)
+		.Some(bm) => {
+			let sliced = try bm.Slice(offset, length)
+			if sliced.NullCount() == 0 {
+				.Ok(.None)
+			} else {
+				.Ok(.Some(sliced))
+			}
+		}
+	}
+}
+
+fun NormalizeValidity(validity: ?NullBitmap) -> ?NullBitmap {
+	match validity {
+		.None => .None
+		.Some(bm) => {
+			if bm.NullCount() == 0 {
+				.None
+			} else {
+				.Some(bm)
+			}
+		}
+	}
+}
+
+fun ValidityNullCount(validity: ?NullBitmap) -> I64 {
+	match validity {
+		.None => 0
+		.Some(bm) => bm.NullCount()
+	}
+}
+
+fun ValidityIsValid(validity: ?NullBitmap, len: I64, index: I64) -> Bool {
+	if index < 0 || index >= len {
+		return false
+	}
+	match validity {
+		.None => true
+		.Some(bm) => bm.IsValid(index)
+	}
+}
+
+fun CheckSliceRange(len: I64, offset: I64, length: I64) -> Unit ! ArrowError {
+	if offset < 0 || length < 0 || offset > len || length > len - offset {
+		return .Err(ArrowError.New(.OutOfBounds, "array slice out of bounds"))
+	}
+	.Ok(.())
+}
+
+fun ValidateFixedValues(values: Buffer, len: I64, width: I64) -> Unit ! ArrowError {
+	if len < 0 {
+		return .Err(ArrowError.New(.InvalidArgument, "array length cannot be negative"))
+	}
+	if len > 0 && values.Len() / width < len {
+		return .Err(ArrowError.New(.OutOfBounds, "values buffer too short for array length"))
+	}
+	.Ok(.())
+}
+
+fun ValidateOffsets(offsets: Buffer, len: I64, dataLen: I64) -> Unit ! ArrowError {
+	if len < 0 {
+		return .Err(ArrowError.New(.InvalidArgument, "array length cannot be negative"))
+	}
+	let expectedBytes = (len + 1) * 4
+	if offsets.Len() < expectedBytes {
+		return .Err(ArrowError.New(.InvalidOffset, "offsets buffer shorter than (len + 1) * 4"))
+	}
+	var prev: I32 = 0
+	var i: I64 = 0
+	for i <= len {
+		let cur = match offsets.GetI32(i * 4) {
+			.Some(v) => v
+			.None => return .Err(ArrowError.New(.InvalidOffset, "failed to read offset"))
+		}
+		if cur < 0 || cur as I64 > dataLen {
+			return .Err(ArrowError.New(.InvalidOffset, "offset out of bounds of child/data buffer"))
+		}
+		if i > 0 && cur < prev {
+			return .Err(ArrowError.New(.InvalidOffset, "offsets must be monotonically non-decreasing"))
+		}
+		prev = cur
+		i += 1
+	}
+	.Ok(.())
+}
+
+// ============================================================================
+// NullArray
+// ============================================================================
+
+pub struct NullArray {
+	len: I64
+}
+
+def NullArray {
+	pub fun New(len: I64) -> NullArray ! ArrowError {
+		if len < 0 {
+			return .Err(ArrowError.New(.InvalidArgument, "NullArray length cannot be negative"))
+		}
+		.Ok(NullArray{ len: len })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Null
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun NullCount(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		_ = self.len
+		_ = index
+		false
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		index >= 0 && index < self.len
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> NullArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		.Ok(NullArray{ len: length })
+	}
+
+	pub fun Equals(self, other: NullArray) -> Bool {
+		self.len == other.len
+	}
+}
+
+// ============================================================================
+// BoolArray (bit-packed LSB-first values + LSB-first validity bitmap)
+// ============================================================================
+
+pub struct BoolArray {
+	values: Buffer
+	bitOffset: I64
+	len: I64
+	validity: ?NullBitmap
+}
+
+def BoolArray {
+	pub fun New(values: Buffer, bitOffset: I64, len: I64, validity: ?NullBitmap) -> BoolArray ! ArrowError {
+		if bitOffset < 0 || len < 0 {
+			return .Err(ArrowError.New(.InvalidArgument, "BoolArray bitOffset and len must be non-negative"))
+		}
+		if BitCeilBytes(bitOffset + len) > values.Len() {
+			return .Err(ArrowError.New(.OutOfBounds, "BoolArray values buffer too short"))
+		}
+		try ValidateValidity(validity, len)
+		.Ok(BoolArray{
+			values: values
+			bitOffset: bitOffset
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Boolean
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun BitOffset(self) -> I64 {
+		self.bitOffset
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?Bool {
+		if !self.IsValid(index) {
+			return .None
+		}
+		.Some(GetBit(self.values, self.bitOffset + index))
+	}
+
+	pub fun RawValue(self, index: I64) -> ?Bool {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		.Some(GetBit(self.values, self.bitOffset + index))
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> BoolArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(BoolArray{
+			values: self.values
+			bitOffset: self.bitOffset + offset
+			len: length
+			validity: val
+		})
+	}
+
+	/// Repacks boolean value bits starting at bit offset 0 (for IPC serialization).
+	pub fun PackValuesAligned(self) -> Buffer {
+		if self.len == 0 {
+			return Buffer.Empty()
+		}
+		let numBytes = BitCeilBytes(self.len)
+		let out = BufferBuilder.WithCapacity(numBytes)
+		var byteIdx: I64 = 0
+		for byteIdx < numBytes {
+			var acc: U8 = 0u8
+			var bit: I64 = 0
+			for bit < 8 {
+				let idx = byteIdx * 8 + bit
+				if idx < self.len && GetBit(self.values, self.bitOffset + idx) {
+					acc = acc | (1u8 << (bit as U8))
+				}
+				bit += 1
+			}
+			out.AppendU8(acc)
+			byteIdx += 1
+		}
+		out.Finish()
+	}
+
+	pub fun Equals(self, other: BoolArray) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let v1 = self.IsValid(i)
+			let v2 = other.IsValid(i)
+			if v1 != v2 {
+				return false
+			}
+			if v1 && GetBit(self.values, self.bitOffset + i) != GetBit(other.values, other.bitOffset + i) {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Signed Integer Arrays: Int8, Int16, Int32, Int64
+// ============================================================================
+
+pub struct Int8Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Int8Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Int8Array ! ArrowError {
+		try ValidateFixedValues(values, len, 1)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len)
+		.Ok(Int8Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Int8
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?I8 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetI8(index)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?I8 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetI8(index)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Int8Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset, length)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Int8Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Int8Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct Int16Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Int16Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Int16Array ! ArrowError {
+		try ValidateFixedValues(values, len, 2)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 2)
+		.Ok(Int16Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Int16
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?I16 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetI16(index * 2)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?I16 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetI16(index * 2)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Int16Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 2, length * 2)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Int16Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Int16Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct Int32Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Int32Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Int32Array ! ArrowError {
+		try ValidateFixedValues(values, len, 4)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 4)
+		.Ok(Int32Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Int32
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?I32 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetI32(index * 4)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?I32 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetI32(index * 4)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Int32Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 4, length * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Int32Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Int32Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct Int64Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Int64Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Int64Array ! ArrowError {
+		try ValidateFixedValues(values, len, 8)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 8)
+		.Ok(Int64Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Int64
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?I64 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetI64(index * 8)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?I64 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetI64(index * 8)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Int64Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 8, length * 8)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Int64Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Int64Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Unsigned Integer Arrays: UInt8, UInt16, UInt32, UInt64
+// ============================================================================
+
+pub struct UInt8Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt8Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt8Array ! ArrowError {
+		try ValidateFixedValues(values, len, 1)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len)
+		.Ok(UInt8Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt8
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U8 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU8(index)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U8 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU8(index)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt8Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset, length)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt8Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt8Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct UInt16Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt16Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt16Array ! ArrowError {
+		try ValidateFixedValues(values, len, 2)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 2)
+		.Ok(UInt16Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt16
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U16 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU16(index * 2)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U16 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU16(index * 2)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt16Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 2, length * 2)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt16Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt16Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct UInt32Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt32Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt32Array ! ArrowError {
+		try ValidateFixedValues(values, len, 4)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 4)
+		.Ok(UInt32Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt32
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U32 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU32(index * 4)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U32 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU32(index * 4)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt32Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 4, length * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt32Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt32Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct UInt64Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt64Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt64Array ! ArrowError {
+		try ValidateFixedValues(values, len, 8)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 8)
+		.Ok(UInt64Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt64
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U64 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU64(index * 8)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U64 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU64(index * 8)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt64Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 8, length * 8)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt64Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt64Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Floating-Point Arrays: Float32, Float64
+// ============================================================================
+
+pub struct Float32Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Float32Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Float32Array ! ArrowError {
+		try ValidateFixedValues(values, len, 4)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 4)
+		.Ok(Float32Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Float32
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?F32 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetF32(index * 4)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?F32 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetF32(index * 4)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Float32Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 4, length * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Float32Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Float32Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != va && vb != vb {
+							// Both NaN: equal structurally.
+						} else if va.ToBits() != vb.ToBits() {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct Float64Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Float64Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Float64Array ! ArrowError {
+		try ValidateFixedValues(values, len, 8)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 8)
+		.Ok(Float64Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Float64
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?F64 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetF64(index * 8)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?F64 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetF64(index * 8)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Float64Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 8, length * 8)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Float64Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Float64Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != va && vb != vb {
+							// Both NaN: equal structurally.
+						} else if va.ToBits() != vb.ToBits() {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Temporal Arrays: Date32, Timestamp
+// ============================================================================
+
+pub struct Date32Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Date32Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> Date32Array ! ArrowError {
+		try ValidateFixedValues(values, len, 4)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 4)
+		.Ok(Date32Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Date32
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?I32 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetI32(index * 4)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?I32 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetI32(index * 4)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Date32Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 4, length * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Date32Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: Date32Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct TimestampArray {
+	unit: TimeUnit
+	timezone: ?String
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def TimestampArray {
+	pub fun New(
+		unit: TimeUnit,
+		timezone: ?String,
+		values: Buffer,
+		len: I64,
+		validity: ?NullBitmap,
+	) -> TimestampArray ! ArrowError {
+		try ValidateFixedValues(values, len, 8)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 8)
+		.Ok(TimestampArray{
+			unit: unit
+			timezone: timezone
+			values: view
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Timestamp(self.unit, self.timezone)
+	}
+
+	pub fun Unit(self) -> TimeUnit {
+		self.unit
+	}
+
+	pub fun Timezone(self) -> ?String {
+		self.timezone
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?I64 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetI64(index * 8)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?I64 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetI64(index * 8)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> TimestampArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 8, length * 8)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(TimestampArray{
+			unit: self.unit
+			timezone: self.timezone
+			values: vals
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: TimestampArray) -> Bool {
+		if self.DataType() != other.DataType() || self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Variable-Length Binary & UTF-8 Arrays (I32 offsets + contiguous data buffer)
+// ============================================================================
+
+pub struct BinaryArray {
+	offsets: Buffer
+	data: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def BinaryArray {
+	pub fun New(offsets: Buffer, data: Buffer, len: I64, validity: ?NullBitmap) -> BinaryArray ! ArrowError {
+		try ValidateOffsets(offsets, len, data.Len())
+		try ValidateValidity(validity, len)
+		let offView = try offsets.Slice(0, (len + 1) * 4)
+		.Ok(BinaryArray{
+			offsets: offView
+			data: data
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Binary
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun OffsetsBuffer(self) -> Buffer {
+		self.offsets
+	}
+
+	pub fun DataBuffer(self) -> Buffer {
+		self.data
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun ValueOffsets(self, index: I64) -> ?struct(I32, I32) {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		let start = match self.offsets.GetI32(index * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let end = match self.offsets.GetI32((index + 1) * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(.(start, end))
+	}
+
+	pub fun Value(self, index: I64) -> ?Slice[U8] {
+		if !self.IsValid(index) {
+			return .None
+		}
+		match self.ValueOffsets(index) {
+			.Some(pair) => {
+				let s = pair.0 as I64
+				let e = pair.1 as I64
+				.Some(self.data.AsSlice()[s..e])
+			}
+			.None => .None
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> BinaryArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let offView = try self.offsets.Slice(offset * 4, (length + 1) * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(BinaryArray{
+			offsets: offView
+			data: self.data
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: BinaryArray) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			match self.Value(i) {
+				.None => match other.Value(i) {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(a) => match other.Value(i) {
+					.None => return false
+					.Some(b) => {
+						if a.Len() != b.Len() {
+							return false
+						}
+						var j: I64 = 0
+						for j < a.Len() {
+							if a[j] != b[j] {
+								return false
+							}
+							j += 1
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct Utf8Array {
+	offsets: Buffer
+	data: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Utf8Array {
+	/// Constructs a validated `Utf8Array`, checking offset monotonicity and strict UTF-8 validity for all valid slots.
+	pub fun New(offsets: Buffer, data: Buffer, len: I64, validity: ?NullBitmap) -> Utf8Array ! ArrowError {
+		try ValidateOffsets(offsets, len, data.Len())
+		try ValidateValidity(validity, len)
+		let offView = try offsets.Slice(0, (len + 1) * 4)
+		let raw = data.AsSlice()
+		var i: I64 = 0
+		for i < len {
+			let start = match offView.GetI32(i * 4) {
+				.Some(v) => v as I64
+				.None => return .Err(ArrowError.New(.InvalidOffset, "missing start offset"))
+			}
+			let end = match offView.GetI32((i + 1) * 4) {
+				.Some(v) => v as I64
+				.None => return .Err(ArrowError.New(.InvalidOffset, "missing end offset"))
+			}
+			if ValidityIsValid(validity, len, i) && !IsValidUtf8(raw[start..end]) {
+				return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array contains invalid UTF-8 byte sequence"))
+			}
+			i += 1
+		}
+		.Ok(Utf8Array{
+			offsets: offView
+			data: data
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Utf8
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun OffsetsBuffer(self) -> Buffer {
+		self.offsets
+	}
+
+	pub fun DataBuffer(self) -> Buffer {
+		self.data
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun ValueOffsets(self, index: I64) -> ?struct(I32, I32) {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		let start = match self.offsets.GetI32(index * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let end = match self.offsets.GetI32((index + 1) * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(.(start, end))
+	}
+
+	pub fun ValueBytes(self, index: I64) -> ?Slice[U8] {
+		if !self.IsValid(index) {
+			return .None
+		}
+		match self.ValueOffsets(index) {
+			.Some(pair) => {
+				let s = pair.0 as I64
+				let e = pair.1 as I64
+				.Some(self.data.AsSlice()[s..e])
+			}
+			.None => .None
+		}
+	}
+
+	pub fun Value(self, index: I64) -> ?String {
+		match self.ValueBytes(index) {
+			.Some(bs) => .Some(String.FromBytes(bs))
+			.None => .None
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Utf8Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let offView = try self.offsets.Slice(offset * 4, (length + 1) * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Utf8Array{
+			offsets: offView
+			data: self.data
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: Utf8Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			match self.Value(i) {
+				.None => match other.Value(i) {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(a) => match other.Value(i) {
+					.None => return false
+					.Some(b) => if a != b {
+						return false
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Nested Arrays: ListArray, StructArray
+// ============================================================================
+
+pub struct ListArray {
+	itemType: DataType
+	offsets: Buffer
+	values: ^ArrowArray
+	len: I64
+	validity: ?NullBitmap
+}
+
+def ListArray {
+	pub fun New(
+		itemType: DataType,
+		offsets: Buffer,
+		values: ArrowArray,
+		len: I64,
+		validity: ?NullBitmap,
+	) -> ListArray ! ArrowError {
+		if values.DataType() != itemType {
+			return .Err(ArrowError.New(.TypeMismatch, "ListArray child values type does not match itemType"))
+		}
+		try ValidateOffsets(offsets, len, values.Len())
+		try ValidateValidity(validity, len)
+		let offView = try offsets.Slice(0, (len + 1) * 4)
+		.Ok(ListArray{
+			itemType: itemType
+			offsets: offView
+			values: box values
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		DataType.ListOf(self.itemType)
+	}
+
+	pub fun ItemType(self) -> DataType {
+		self.itemType
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun OffsetsBuffer(self) -> Buffer {
+		self.offsets
+	}
+
+	pub fun Values(self) -> ArrowArray {
+		*self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun ValueOffsets(self, index: I64) -> ?struct(I32, I32) {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		let start = match self.offsets.GetI32(index * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let end = match self.offsets.GetI32((index + 1) * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(.(start, end))
+	}
+
+	/// Returns the zero-copy child slice corresponding to list element `index`, or `.None` if null or out of bounds.
+	pub fun Value(self, index: I64) -> ?ArrowArray {
+		if !self.IsValid(index) {
+			return .None
+		}
+		match self.ValueOffsets(index) {
+			.Some(pair) => {
+				let start = pair.0 as I64
+				let length = (pair.1 - pair.0) as I64
+				match (*self.values).Slice(start, length) {
+					.Ok(sliced) => .Some(sliced)
+					.Err(_) => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> ListArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let offView = try self.offsets.Slice(offset * 4, (length + 1) * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(ListArray{
+			itemType: self.itemType
+			offsets: offView
+			values: self.values
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: ListArray) -> Bool {
+		if self.itemType != other.itemType || self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			match self.Value(i) {
+				.None => match other.Value(i) {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(a) => match other.Value(i) {
+					.None => return false
+					.Some(b) => if !a.Equals(b) {
+						return false
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct StructArray {
+	fields: List[Field]
+	columns: List[ArrowArray]
+	len: I64
+	validity: ?NullBitmap
+}
+
+def StructArray {
+	pub fun New(
+		fields: List[Field],
+		columns: List[ArrowArray],
+		len: I64,
+		validity: ?NullBitmap,
+	) -> StructArray ! ArrowError {
+		if len < 0 {
+			return .Err(ArrowError.New(.InvalidArgument, "StructArray length cannot be negative"))
+		}
+		if fields.Len() != columns.Len() {
+			return .Err(ArrowError.New(.SchemaMismatch, "StructArray field count does not match column count"))
+		}
+		try ValidateValidity(validity, len)
+		var i: I64 = 0
+		for i < fields.Len() {
+			if columns[i].DataType() != fields[i].dataType {
+				return .Err(ArrowError.New(.TypeMismatch, "StructArray column type mismatch at field: " + fields[i].name))
+			}
+			if columns[i].Len() != len {
+				return .Err(ArrowError.New(.SchemaMismatch, "StructArray child column length does not match struct length"))
+			}
+			if !fields[i].nullable && columns[i].NullCount() > 0 {
+				// Per Arrow spec, child columns may carry nulls only where struct parent is null,
+				// unless strict non-nullability is violated on valid rows.
+				var r: I64 = 0
+				for r < len {
+					if ValidityIsValid(validity, len, r) && columns[i].IsNull(r) {
+						return .Err(ArrowError.New(
+							.NullabilityViolation,
+							"non-nullable struct child field contains null: " + fields[i].name,
+						))
+					}
+					r += 1
+				}
+			}
+			i += 1
+		}
+		.Ok(StructArray{
+			fields: fields
+			columns: columns
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		DataType.StructOf(self.fields)
+	}
+
+	pub fun Fields(self) -> List[Field] {
+		self.fields
+	}
+
+	pub fun Columns(self) -> List[ArrowArray] {
+		self.columns
+	}
+
+	pub fun NumFields(self) -> I64 {
+		self.fields.Len()
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Column(self, index: I64) -> ?ArrowArray {
+		if index < 0 || index >= self.columns.Len() {
+			return .None
+		}
+		.Some(self.columns[index])
+	}
+
+	pub fun ColumnByName(self, name: String) -> ?ArrowArray {
+		var i: I64 = 0
+		for i < self.fields.Len() {
+			if self.fields[i].name == name {
+				return .Some(self.columns[i])
+			}
+			i += 1
+		}
+		.None
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> StructArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let slicedCols = List[ArrowArray].WithCapacity(self.columns.Len())
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			slicedCols.Push(try self.columns[i].Slice(offset, length))
+			i += 1
+		}
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(StructArray{
+			fields: self.fields
+			columns: slicedCols
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: StructArray) -> Bool {
+		if self.DataType() != other.DataType() || self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var r: I64 = 0
+		for r < self.len {
+			if self.IsValid(r) != other.IsValid(r) {
+				return false
+			}
+			r += 1
+		}
+		var c: I64 = 0
+		for c < self.columns.Len() {
+			// Compare valid rows (when parent struct is null, child slot values are ignored per Arrow spec).
+			if self.NullCount() == 0 {
+				if !self.columns[c].Equals(other.columns[c]) {
+					return false
+				}
+			} else {
+				var idx: I64 = 0
+				for idx < self.len {
+					if self.IsValid(idx) {
+						let aSlice = match self.columns[c].Slice(idx, 1) {
+							.Ok(s) => s
+							.Err(_) => return false
+						}
+						let bSlice = match other.columns[c].Slice(idx, 1) {
+							.Ok(s) => s
+							.Err(_) => return false
+						}
+						if !aSlice.Equals(bSlice) {
+							return false
+						}
+					}
+					idx += 1
+				}
+			}
+			c += 1
+		}
+		true
+	}
+}
+
+// ============================================================================
+// Unified ArrowArray Enum
+// ============================================================================
+
+/// Unified Apache Arrow columnar array enum covering all supported primitive, variable-length, and nested types.
+pub enum ArrowArray {
+	Null(NullArray)
+	Boolean(BoolArray)
+	Int8(Int8Array)
+	Int16(Int16Array)
+	Int32(Int32Array)
+	Int64(Int64Array)
+	UInt8(UInt8Array)
+	UInt16(UInt16Array)
+	UInt32(UInt32Array)
+	UInt64(UInt64Array)
+	Float32(Float32Array)
+	Float64(Float64Array)
+	Utf8(Utf8Array)
+	Binary(BinaryArray)
+	Date32(Date32Array)
+	Timestamp(TimestampArray)
+	List(ListArray)
+	Struct(StructArray)
+}
+
+def ArrowArray: Eq {
+	pub fun Eq(self, other: ArrowArray) -> Bool {
+		self.Equals(other)
+	}
+}
+
+def ArrowArray {
+	pub fun DataType(self) -> DataType {
+		match self {
+			.Null(a) => a.DataType()
+			.Boolean(a) => a.DataType()
+			.Int8(a) => a.DataType()
+			.Int16(a) => a.DataType()
+			.Int32(a) => a.DataType()
+			.Int64(a) => a.DataType()
+			.UInt8(a) => a.DataType()
+			.UInt16(a) => a.DataType()
+			.UInt32(a) => a.DataType()
+			.UInt64(a) => a.DataType()
+			.Float32(a) => a.DataType()
+			.Float64(a) => a.DataType()
+			.Utf8(a) => a.DataType()
+			.Binary(a) => a.DataType()
+			.Date32(a) => a.DataType()
+			.Timestamp(a) => a.DataType()
+			.List(a) => a.DataType()
+			.Struct(a) => a.DataType()
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		match self {
+			.Null(a) => a.Len()
+			.Boolean(a) => a.Len()
+			.Int8(a) => a.Len()
+			.Int16(a) => a.Len()
+			.Int32(a) => a.Len()
+			.Int64(a) => a.Len()
+			.UInt8(a) => a.Len()
+			.UInt16(a) => a.Len()
+			.UInt32(a) => a.Len()
+			.UInt64(a) => a.Len()
+			.Float32(a) => a.Len()
+			.Float64(a) => a.Len()
+			.Utf8(a) => a.Len()
+			.Binary(a) => a.Len()
+			.Date32(a) => a.Len()
+			.Timestamp(a) => a.Len()
+			.List(a) => a.Len()
+			.Struct(a) => a.Len()
+		}
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.Len() == 0
+	}
+
+	pub fun NullCount(self) -> I64 {
+		match self {
+			.Null(a) => a.NullCount()
+			.Boolean(a) => a.NullCount()
+			.Int8(a) => a.NullCount()
+			.Int16(a) => a.NullCount()
+			.Int32(a) => a.NullCount()
+			.Int64(a) => a.NullCount()
+			.UInt8(a) => a.NullCount()
+			.UInt16(a) => a.NullCount()
+			.UInt32(a) => a.NullCount()
+			.UInt64(a) => a.NullCount()
+			.Float32(a) => a.NullCount()
+			.Float64(a) => a.NullCount()
+			.Utf8(a) => a.NullCount()
+			.Binary(a) => a.NullCount()
+			.Date32(a) => a.NullCount()
+			.Timestamp(a) => a.NullCount()
+			.List(a) => a.NullCount()
+			.Struct(a) => a.NullCount()
+		}
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		match self {
+			.Null(a) => a.IsValid(index)
+			.Boolean(a) => a.IsValid(index)
+			.Int8(a) => a.IsValid(index)
+			.Int16(a) => a.IsValid(index)
+			.Int32(a) => a.IsValid(index)
+			.Int64(a) => a.IsValid(index)
+			.UInt8(a) => a.IsValid(index)
+			.UInt16(a) => a.IsValid(index)
+			.UInt32(a) => a.IsValid(index)
+			.UInt64(a) => a.IsValid(index)
+			.Float32(a) => a.IsValid(index)
+			.Float64(a) => a.IsValid(index)
+			.Utf8(a) => a.IsValid(index)
+			.Binary(a) => a.IsValid(index)
+			.Date32(a) => a.IsValid(index)
+			.Timestamp(a) => a.IsValid(index)
+			.List(a) => a.IsValid(index)
+			.Struct(a) => a.IsValid(index)
+		}
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		match self {
+			.Null(_) => .None
+			.Boolean(a) => a.Validity()
+			.Int8(a) => a.Validity()
+			.Int16(a) => a.Validity()
+			.Int32(a) => a.Validity()
+			.Int64(a) => a.Validity()
+			.UInt8(a) => a.Validity()
+			.UInt16(a) => a.Validity()
+			.UInt32(a) => a.Validity()
+			.UInt64(a) => a.Validity()
+			.Float32(a) => a.Validity()
+			.Float64(a) => a.Validity()
+			.Utf8(a) => a.Validity()
+			.Binary(a) => a.Validity()
+			.Date32(a) => a.Validity()
+			.Timestamp(a) => a.Validity()
+			.List(a) => a.Validity()
+			.Struct(a) => a.Validity()
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> ArrowArray ! ArrowError {
+		match self {
+			.Null(a) => .Ok(.Null(try a.Slice(offset, length)))
+			.Boolean(a) => .Ok(.Boolean(try a.Slice(offset, length)))
+			.Int8(a) => .Ok(.Int8(try a.Slice(offset, length)))
+			.Int16(a) => .Ok(.Int16(try a.Slice(offset, length)))
+			.Int32(a) => .Ok(.Int32(try a.Slice(offset, length)))
+			.Int64(a) => .Ok(.Int64(try a.Slice(offset, length)))
+			.UInt8(a) => .Ok(.UInt8(try a.Slice(offset, length)))
+			.UInt16(a) => .Ok(.UInt16(try a.Slice(offset, length)))
+			.UInt32(a) => .Ok(.UInt32(try a.Slice(offset, length)))
+			.UInt64(a) => .Ok(.UInt64(try a.Slice(offset, length)))
+			.Float32(a) => .Ok(.Float32(try a.Slice(offset, length)))
+			.Float64(a) => .Ok(.Float64(try a.Slice(offset, length)))
+			.Utf8(a) => .Ok(.Utf8(try a.Slice(offset, length)))
+			.Binary(a) => .Ok(.Binary(try a.Slice(offset, length)))
+			.Date32(a) => .Ok(.Date32(try a.Slice(offset, length)))
+			.Timestamp(a) => .Ok(.Timestamp(try a.Slice(offset, length)))
+			.List(a) => .Ok(.List(try a.Slice(offset, length)))
+			.Struct(a) => .Ok(.Struct(try a.Slice(offset, length)))
+		}
+	}
+
+	pub fun Equals(self, other: ArrowArray) -> Bool {
+		match self {
+			.Null(a) => match other {
+				.Null(b) => a.Equals(b)
+				_ => false
+			}
+			.Boolean(a) => match other {
+				.Boolean(b) => a.Equals(b)
+				_ => false
+			}
+			.Int8(a) => match other {
+				.Int8(b) => a.Equals(b)
+				_ => false
+			}
+			.Int16(a) => match other {
+				.Int16(b) => a.Equals(b)
+				_ => false
+			}
+			.Int32(a) => match other {
+				.Int32(b) => a.Equals(b)
+				_ => false
+			}
+			.Int64(a) => match other {
+				.Int64(b) => a.Equals(b)
+				_ => false
+			}
+			.UInt8(a) => match other {
+				.UInt8(b) => a.Equals(b)
+				_ => false
+			}
+			.UInt16(a) => match other {
+				.UInt16(b) => a.Equals(b)
+				_ => false
+			}
+			.UInt32(a) => match other {
+				.UInt32(b) => a.Equals(b)
+				_ => false
+			}
+			.UInt64(a) => match other {
+				.UInt64(b) => a.Equals(b)
+				_ => false
+			}
+			.Float32(a) => match other {
+				.Float32(b) => a.Equals(b)
+				_ => false
+			}
+			.Float64(a) => match other {
+				.Float64(b) => a.Equals(b)
+				_ => false
+			}
+			.Utf8(a) => match other {
+				.Utf8(b) => a.Equals(b)
+				_ => false
+			}
+			.Binary(a) => match other {
+				.Binary(b) => a.Equals(b)
+				_ => false
+			}
+			.Date32(a) => match other {
+				.Date32(b) => a.Equals(b)
+				_ => false
+			}
+			.Timestamp(a) => match other {
+				.Timestamp(b) => a.Equals(b)
+				_ => false
+			}
+			.List(a) => match other {
+				.List(b) => a.Equals(b)
+				_ => false
+			}
+			.Struct(a) => match other {
+				.Struct(b) => a.Equals(b)
+				_ => false
+			}
+		}
+	}
+
+	pub fun AsNull(self) -> ?NullArray {
+		match self {
+			.Null(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsBool(self) -> ?BoolArray {
+		match self {
+			.Boolean(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsInt8(self) -> ?Int8Array {
+		match self {
+			.Int8(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsInt16(self) -> ?Int16Array {
+		match self {
+			.Int16(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsInt32(self) -> ?Int32Array {
+		match self {
+			.Int32(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsInt64(self) -> ?Int64Array {
+		match self {
+			.Int64(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsUInt8(self) -> ?UInt8Array {
+		match self {
+			.UInt8(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsUInt16(self) -> ?UInt16Array {
+		match self {
+			.UInt16(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsUInt32(self) -> ?UInt32Array {
+		match self {
+			.UInt32(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsUInt64(self) -> ?UInt64Array {
+		match self {
+			.UInt64(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsFloat32(self) -> ?Float32Array {
+		match self {
+			.Float32(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsFloat64(self) -> ?Float64Array {
+		match self {
+			.Float64(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsUtf8(self) -> ?Utf8Array {
+		match self {
+			.Utf8(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsBinary(self) -> ?BinaryArray {
+		match self {
+			.Binary(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsDate32(self) -> ?Date32Array {
+		match self {
+			.Date32(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsTimestamp(self) -> ?TimestampArray {
+		match self {
+			.Timestamp(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsList(self) -> ?ListArray {
+		match self {
+			.List(a) => .Some(a)
+			_ => .None
+		}
+	}
+
+	pub fun AsStruct(self) -> ?StructArray {
+		match self {
+			.Struct(a) => .Some(a)
+			_ => .None
+		}
+	}
+}
+
+/// Constructs an empty (0-length) `ArrowArray` matching `dataType`.
+pub fun EmptyArray(dataType: DataType) -> ArrowArray ! ArrowError {
+	let emptyBuf = Buffer.Empty()
+	let zeroOff = BufferBuilder.WithCapacity(4)
+	zeroOff.AppendI32(0i32)
+	let singleZero = zeroOff.Finish()
+	match dataType {
+		.Null => .Ok(.Null(try NullArray.New(0)))
+		.Boolean => .Ok(.Boolean(try BoolArray.New(emptyBuf, 0, 0, .None)))
+		.Int8 => .Ok(.Int8(try Int8Array.New(emptyBuf, 0, .None)))
+		.Int16 => .Ok(.Int16(try Int16Array.New(emptyBuf, 0, .None)))
+		.Int32 => .Ok(.Int32(try Int32Array.New(emptyBuf, 0, .None)))
+		.Int64 => .Ok(.Int64(try Int64Array.New(emptyBuf, 0, .None)))
+		.UInt8 => .Ok(.UInt8(try UInt8Array.New(emptyBuf, 0, .None)))
+		.UInt16 => .Ok(.UInt16(try UInt16Array.New(emptyBuf, 0, .None)))
+		.UInt32 => .Ok(.UInt32(try UInt32Array.New(emptyBuf, 0, .None)))
+		.UInt64 => .Ok(.UInt64(try UInt64Array.New(emptyBuf, 0, .None)))
+		.Float32 => .Ok(.Float32(try Float32Array.New(emptyBuf, 0, .None)))
+		.Float64 => .Ok(.Float64(try Float64Array.New(emptyBuf, 0, .None)))
+		.Utf8 => .Ok(.Utf8(try Utf8Array.New(singleZero, emptyBuf, 0, .None)))
+		.Binary => .Ok(.Binary(try BinaryArray.New(singleZero, emptyBuf, 0, .None)))
+		.Date32 => .Ok(.Date32(try Date32Array.New(emptyBuf, 0, .None)))
+		.Timestamp(u, tz) => .Ok(.Timestamp(try TimestampArray.New(u, tz, emptyBuf, 0, .None)))
+		.List(elem) => {
+			let child = try EmptyArray(*elem)
+			.Ok(.List(try ListArray.New(*elem, singleZero, child, 0, .None)))
+		}
+		.Struct(fields) => {
+			let cols = List[ArrowArray].WithCapacity(fields.Len())
+			var i: I64 = 0
+			for i < fields.Len() {
+				cols.Push(try EmptyArray(fields[i].dataType))
+				i += 1
+			}
+			.Ok(.Struct(try StructArray.New(fields, cols, 0, .None)))
+		}
+	}
+}

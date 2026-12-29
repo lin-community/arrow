@@ -1,0 +1,194 @@
+//! Error types, safety limits, and strict UTF-8 validation for `arrow`.
+
+/// Maximum allowed nesting depth for recursive `DataType` definitions (`List`/`Struct`).
+pub const MAX_SCHEMA_DEPTH: I64 = 32
+/// Maximum allowed number of fields in a single `Schema` or `Struct`.
+pub const MAX_SCHEMA_FIELDS: I64 = 4096
+/// Default maximum byte length of a single Arrow IPC metadata message (64 MiB).
+pub const MAX_IPC_MESSAGE_BYTES: I64 = 67108864
+/// Default maximum byte length of a single Arrow IPC RecordBatch body (256 MiB).
+pub const MAX_IPC_BODY_BYTES: I64 = 268435456
+/// Default maximum number of RecordBatches decoded from a single IPC stream or file.
+pub const MAX_IPC_BATCHES: I64 = 65536
+/// Default maximum number of rows allowed in a single decoded IPC RecordBatch.
+pub const MAX_IPC_ROWS_PER_BATCH: I64 = 16777216
+
+pub enum ArrowErrorKind {
+	InvalidArgument
+	SchemaMismatch
+	TypeMismatch
+	OutOfBounds
+	NullabilityViolation
+	InvalidUtf8
+	InvalidOffset
+	InvalidIpcFormat
+	UnexpectedEof
+	LimitExceeded
+	Overflow
+	Unsupported
+}
+
+def ArrowErrorKind: Eq, ToString {
+	pub fun Eq(self, other: ArrowErrorKind) -> Bool {
+		match self {
+			.InvalidArgument => match other {
+				.InvalidArgument => true
+				_ => false
+			}
+			.SchemaMismatch => match other {
+				.SchemaMismatch => true
+				_ => false
+			}
+			.TypeMismatch => match other {
+				.TypeMismatch => true
+				_ => false
+			}
+			.OutOfBounds => match other {
+				.OutOfBounds => true
+				_ => false
+			}
+			.NullabilityViolation => match other {
+				.NullabilityViolation => true
+				_ => false
+			}
+			.InvalidUtf8 => match other {
+				.InvalidUtf8 => true
+				_ => false
+			}
+			.InvalidOffset => match other {
+				.InvalidOffset => true
+				_ => false
+			}
+			.InvalidIpcFormat => match other {
+				.InvalidIpcFormat => true
+				_ => false
+			}
+			.UnexpectedEof => match other {
+				.UnexpectedEof => true
+				_ => false
+			}
+			.LimitExceeded => match other {
+				.LimitExceeded => true
+				_ => false
+			}
+			.Overflow => match other {
+				.Overflow => true
+				_ => false
+			}
+			.Unsupported => match other {
+				.Unsupported => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidArgument => "invalid_argument"
+			.SchemaMismatch => "schema_mismatch"
+			.TypeMismatch => "type_mismatch"
+			.OutOfBounds => "out_of_bounds"
+			.NullabilityViolation => "nullability_violation"
+			.InvalidUtf8 => "invalid_utf8"
+			.InvalidOffset => "invalid_offset"
+			.InvalidIpcFormat => "invalid_ipc_format"
+			.UnexpectedEof => "unexpected_eof"
+			.LimitExceeded => "limit_exceeded"
+			.Overflow => "overflow"
+			.Unsupported => "unsupported"
+		}
+	}
+}
+
+pub struct ArrowError {
+	pub kind: ArrowErrorKind
+	pub message: String
+}
+
+def ArrowError: Eq, ToString {
+	pub fun Eq(self, other: ArrowError) -> Bool {
+		self.kind == other.kind && self.message == other.message
+	}
+
+	pub fun ToString(self) -> String {
+		"arrow(" + self.kind.ToString() + "): " + self.message
+	}
+}
+
+def ArrowError {
+	pub fun Message(self) -> String {
+		self.message
+	}
+
+	pub fun New(kind: ArrowErrorKind, message: String) -> ArrowError {
+		ArrowError{ kind: kind; message: message }
+	}
+}
+
+/// Checks overflow-safe remaining capacity (`total - off >= need`).
+pub fun HasRemaining(total: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || total < off {
+		return false
+	}
+	total - off >= need
+}
+
+/// Strict RFC 3629 UTF-8 validation (rejects overlong sequences, UTF-16 surrogates, >U+10FFFF, truncation).
+pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
+	let n = data.Len()
+	var i: I64 = 0
+	for i < n {
+		let b0 = data[i] as I64
+		if b0 < 0x80 {
+			i += 1
+			for i < n && data[i] as I64 < 0x80 {
+				i += 1
+			}
+		} else if b0 >= 0xC2 && b0 <= 0xDF {
+			if !HasRemaining(n, i, 2) {
+				return false
+			}
+			let b1 = data[i + 1] as I64
+			if (b1 & 0xC0) != 0x80 {
+				return false
+			}
+			i += 2
+		} else if b0 >= 0xE0 && b0 <= 0xEF {
+			if !HasRemaining(n, i, 3) {
+				return false
+			}
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 {
+				return false
+			}
+			if b0 == 0xE0 && b1 < 0xA0 {
+				return false
+			}
+			if b0 == 0xED && b1 >= 0xA0 {
+				return false
+			}
+			i += 3
+		} else if b0 >= 0xF0 && b0 <= 0xF4 {
+			if !HasRemaining(n, i, 4) {
+				return false
+			}
+			let b1 = data[i + 1] as I64
+			let b2 = data[i + 2] as I64
+			let b3 = data[i + 3] as I64
+			if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 {
+				return false
+			}
+			if b0 == 0xF0 && b1 < 0x90 {
+				return false
+			}
+			if b0 == 0xF4 && b1 >= 0x90 {
+				return false
+			}
+			i += 4
+		} else {
+			return false
+		}
+	}
+	true
+}

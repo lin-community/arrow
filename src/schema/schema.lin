@@ -1,0 +1,482 @@
+//! Apache Arrow logical type system (`DataType`, `TimeUnit`), `Field`, and `Schema`.
+
+pub enum TimeUnit {
+	Second
+	Millisecond
+	Microsecond
+	Nanosecond
+}
+
+def TimeUnit: Eq, ToString {
+	pub fun Eq(self, other: TimeUnit) -> Bool {
+		match self {
+			.Second => match other {
+				.Second => true
+				_ => false
+			}
+			.Millisecond => match other {
+				.Millisecond => true
+				_ => false
+			}
+			.Microsecond => match other {
+				.Microsecond => true
+				_ => false
+			}
+			.Nanosecond => match other {
+				.Nanosecond => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Second => "s"
+			.Millisecond => "ms"
+			.Microsecond => "us"
+			.Nanosecond => "ns"
+		}
+	}
+}
+
+/// Key-value metadata pair attached to a `Field` or `Schema`.
+pub struct KeyValue {
+	pub key: String
+	pub value: String
+}
+
+def KeyValue: Eq {
+	pub fun Eq(self, other: KeyValue) -> Bool {
+		self.key == other.key && self.value == other.value
+	}
+}
+
+def KeyValue {
+	pub fun New(key: String, value: String) -> KeyValue {
+		KeyValue{ key: key; value: value }
+	}
+}
+
+/// Apache Arrow logical data type.
+pub enum DataType {
+	Null
+	Boolean
+	Int8
+	Int16
+	Int32
+	Int64
+	UInt8
+	UInt16
+	UInt32
+	UInt64
+	Float32
+	Float64
+	Utf8
+	Binary
+	Date32
+	Timestamp(TimeUnit, ?String)
+	List(^DataType)
+	Struct(List[Field])
+}
+
+fun OptStringEq(a: ?String, b: ?String) -> Bool {
+	match a {
+		.None => match b {
+			.None => true
+			.Some(_) => false
+		}
+		.Some(sa) => match b {
+			.None => false
+			.Some(sb) => sa == sb
+		}
+	}
+}
+
+fun MetaListEq(a: List[KeyValue], b: List[KeyValue]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun FieldListEq(a: List[Field], b: List[Field]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+def DataType: Eq, ToString {
+	pub fun Eq(self, other: DataType) -> Bool {
+		match self {
+			.Null => match other {
+				.Null => true
+				_ => false
+			}
+			.Boolean => match other {
+				.Boolean => true
+				_ => false
+			}
+			.Int8 => match other {
+				.Int8 => true
+				_ => false
+			}
+			.Int16 => match other {
+				.Int16 => true
+				_ => false
+			}
+			.Int32 => match other {
+				.Int32 => true
+				_ => false
+			}
+			.Int64 => match other {
+				.Int64 => true
+				_ => false
+			}
+			.UInt8 => match other {
+				.UInt8 => true
+				_ => false
+			}
+			.UInt16 => match other {
+				.UInt16 => true
+				_ => false
+			}
+			.UInt32 => match other {
+				.UInt32 => true
+				_ => false
+			}
+			.UInt64 => match other {
+				.UInt64 => true
+				_ => false
+			}
+			.Float32 => match other {
+				.Float32 => true
+				_ => false
+			}
+			.Float64 => match other {
+				.Float64 => true
+				_ => false
+			}
+			.Utf8 => match other {
+				.Utf8 => true
+				_ => false
+			}
+			.Binary => match other {
+				.Binary => true
+				_ => false
+			}
+			.Date32 => match other {
+				.Date32 => true
+				_ => false
+			}
+			.Timestamp(u1, tz1) => match other {
+				.Timestamp(u2, tz2) => u1 == u2 && OptStringEq(tz1, tz2)
+				_ => false
+			}
+			.List(elem1) => match other {
+				.List(elem2) => *elem1 == *elem2
+				_ => false
+			}
+			.Struct(fields1) => match other {
+				.Struct(fields2) => FieldListEq(fields1, fields2)
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Null => "Null"
+			.Boolean => "Boolean"
+			.Int8 => "Int8"
+			.Int16 => "Int16"
+			.Int32 => "Int32"
+			.Int64 => "Int64"
+			.UInt8 => "UInt8"
+			.UInt16 => "UInt16"
+			.UInt32 => "UInt32"
+			.UInt64 => "UInt64"
+			.Float32 => "Float32"
+			.Float64 => "Float64"
+			.Utf8 => "Utf8"
+			.Binary => "Binary"
+			.Date32 => "Date32"
+			.Timestamp(unit, tz) => match tz {
+				.None => "Timestamp(" + unit.ToString() + ")"
+				.Some(z) => "Timestamp(" + unit.ToString() + ", " + z + ")"
+			}
+			.List(elem) => "List<" + (*elem).ToString() + ">"
+			.Struct(fields) => {
+				var out = "Struct<"
+				var i: I64 = 0
+				for i < fields.Len() {
+					if i > 0 {
+						out = out + ", "
+					}
+					out = out + fields[i].ToString()
+					i += 1
+				}
+				out + ">"
+			}
+		}
+	}
+}
+
+def DataType {
+	/// Constructs a `List` data type wrapping `elemType`.
+	pub fun ListOf(elemType: DataType) -> DataType {
+		.List(box elemType)
+	}
+
+	/// Constructs a `Struct` data type wrapping `fields`.
+	pub fun StructOf(fields: List[Field]) -> DataType {
+		.Struct(fields)
+	}
+
+	/// Constructs a `Timestamp` data type with `unit` and optional timezone.
+	pub fun TimestampOf(unit: TimeUnit, tz: ?String) -> DataType {
+		.Timestamp(unit, tz)
+	}
+
+	/// Returns `true` if `self` is a signed/unsigned integer or floating-point type.
+	pub fun IsNumeric(self) -> Bool {
+		match self {
+			.Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 | .Float64 => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if `self` is a fixed-width primitive type (including temporal types).
+	pub fun IsFixedWidth(self) -> Bool {
+		match self {
+			.Int8 | .Int16 | .Int32 | .Int64 | .UInt8 | .UInt16 | .UInt32 | .UInt64 | .Float32 |
+				.Float64 | .Date32 => true
+			.Timestamp(_, _) => true
+			_ => false
+		}
+	}
+
+	/// Returns `true` if `self` is a nested container type (`List` or `Struct`).
+	pub fun IsNested(self) -> Bool {
+		match self {
+			.List(_) => true
+			.Struct(_) => true
+			_ => false
+		}
+	}
+
+	/// Returns the fixed byte width per element for fixed-width primitive types, or `.None`.
+	pub fun ByteWidth(self) -> ?I64 {
+		match self {
+			.Int8 | .UInt8 => .Some(1)
+			.Int16 | .UInt16 => .Some(2)
+			.Int32 | .UInt32 | .Float32 | .Date32 => .Some(4)
+			.Int64 | .UInt64 | .Float64 => .Some(8)
+			.Timestamp(_, _) => .Some(8)
+			_ => .None
+		}
+	}
+
+	/// Validates that nested type depth does not exceed `maxDepth` and struct field counts stay within limits.
+	pub fun Validate(self, maxDepth: I64) -> Unit ! ArrowError {
+		ValidateDataTypeDepth(self, 0, maxDepth)
+	}
+}
+
+fun ValidateDataTypeDepth(dt: DataType, depth: I64, maxDepth: I64) -> Unit ! ArrowError {
+	if depth > maxDepth {
+		return .Err(ArrowError.New(.LimitExceeded, "schema nesting depth exceeds maximum"))
+	}
+	match dt {
+		.List(elem) => ValidateDataTypeDepth(*elem, depth + 1, maxDepth)
+		.Struct(fields) => {
+			if fields.Len() > MAX_SCHEMA_FIELDS {
+				return .Err(ArrowError.New(.LimitExceeded, "struct field count exceeds maximum"))
+			}
+			var i: I64 = 0
+			for i < fields.Len() {
+				try ValidateDataTypeDepth(fields[i].dataType, depth + 1, maxDepth)
+				i += 1
+			}
+			.Ok(.())
+		}
+		_ => .Ok(.())
+	}
+}
+
+/// Named, typed, nullable column field with optional metadata.
+pub struct Field {
+	pub name: String
+	pub dataType: DataType
+	pub nullable: Bool
+	pub metadata: List[KeyValue]
+}
+
+def Field: Eq, ToString {
+	pub fun Eq(self, other: Field) -> Bool {
+		self.name == other.name && self.dataType == other.dataType &&
+			self.nullable == other.nullable && MetaListEq(self.metadata, other.metadata)
+	}
+
+	pub fun ToString(self) -> String {
+		let nullTag = if self.nullable { "?" } else { "" }
+		self.name + ": " + self.dataType.ToString() + nullTag
+	}
+}
+
+def Field {
+	pub fun New(name: String, dataType: DataType, nullable: Bool) -> Field {
+		Field{
+			name: name
+			dataType: dataType
+			nullable: nullable
+			metadata: []
+		}
+	}
+
+	pub fun WithMetadata(self, metadata: List[KeyValue]) -> Field {
+		Field{
+			name: self.name
+			dataType: self.dataType
+			nullable: self.nullable
+			metadata: metadata
+		}
+	}
+
+	pub fun GetMetadata(self, key: String) -> ?String {
+		var i: I64 = 0
+		for i < self.metadata.Len() {
+			if self.metadata[i].key == key {
+				return .Some(self.metadata[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Schema describing the ordered fields and metadata of a `RecordBatch`.
+pub struct Schema {
+	pub fields: List[Field]
+	pub metadata: List[KeyValue]
+}
+
+def Schema: Eq, ToString {
+	pub fun Eq(self, other: Schema) -> Bool {
+		FieldListEq(self.fields, other.fields) && MetaListEq(self.metadata, other.metadata)
+	}
+
+	pub fun ToString(self) -> String {
+		var out = "Schema["
+		var i: I64 = 0
+		for i < self.fields.Len() {
+			if i > 0 {
+				out = out + ", "
+			}
+			out = out + self.fields[i].ToString()
+			i += 1
+		}
+		out + "]"
+	}
+}
+
+def Schema {
+	pub fun New(fields: List[Field]) -> Schema ! ArrowError {
+		Schema.NewWithMetadata(fields, [])
+	}
+
+	pub fun NewWithMetadata(fields: List[Field], metadata: List[KeyValue]) -> Schema ! ArrowError {
+		if fields.Len() > MAX_SCHEMA_FIELDS {
+			return .Err(ArrowError.New(.LimitExceeded, "schema field count exceeds maximum"))
+		}
+		var i: I64 = 0
+		for i < fields.Len() {
+			try fields[i].dataType.Validate(MAX_SCHEMA_DEPTH)
+			i += 1
+		}
+		.Ok(Schema{ fields: fields; metadata: metadata })
+	}
+
+	pub fun NumFields(self) -> I64 {
+		self.fields.Len()
+	}
+
+	pub fun FieldAt(self, index: I64) -> ?Field {
+		if index < 0 || index >= self.fields.Len() {
+			return .None
+		}
+		.Some(self.fields[index])
+	}
+
+	pub fun IndexOf(self, name: String) -> ?I64 {
+		var i: I64 = 0
+		for i < self.fields.Len() {
+			if self.fields[i].name == name {
+				return .Some(i)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	pub fun FieldByName(self, name: String) -> ?Field {
+		match self.IndexOf(name) {
+			.Some(idx) => .Some(self.fields[idx])
+			.None => .None
+		}
+	}
+
+	pub fun GetMetadata(self, key: String) -> ?String {
+		var i: I64 = 0
+		for i < self.metadata.Len() {
+			if self.metadata[i].key == key {
+				return .Some(self.metadata[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+
+	/// Projects this schema to the columns specified by `indices`.
+	pub fun Project(self, indices: Slice[I64]) -> Schema ! ArrowError {
+		let projected = List[Field].WithCapacity(indices.Len())
+		var i: I64 = 0
+		for i < indices.Len() {
+			let idx = indices[i]
+			if idx < 0 || idx >= self.fields.Len() {
+				return .Err(ArrowError.New(.OutOfBounds, "schema projection index out of bounds"))
+			}
+			projected.Push(self.fields[idx])
+			i += 1
+		}
+		Schema.NewWithMetadata(projected, self.metadata)
+	}
+
+	/// Projects this schema to the columns specified by field `names`.
+	pub fun ProjectByNames(self, names: Slice[String]) -> Schema ! ArrowError {
+		let indices = List[I64].WithCapacity(names.Len())
+		var i: I64 = 0
+		for i < names.Len() {
+			match self.IndexOf(names[i]) {
+				.Some(idx) => indices.Push(idx)
+				.None => return .Err(ArrowError.New(.SchemaMismatch, "field not found in schema: " + names[i]))
+			}
+			i += 1
+		}
+		self.Project(indices.AsSlice())
+	}
+}

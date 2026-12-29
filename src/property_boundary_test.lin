@@ -1,0 +1,243 @@
+//! Additional property, boundary, nested-IPC, float total-order, and deep-corruption tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MustOkProp[T](t: ^testing.Test, res: T ! ArrowError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Assert(false)
+			panic e.ToString()
+		}
+	}
+}
+
+fun ExpectPropErr[T](t: ^testing.Test, res: T ! ArrowError, kind: ArrowErrorKind) {
+	match res {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind, kind)
+	}
+}
+
+@Test
+fun TestFloatTotalOrderSortAndNanAggregations(t: ^testing.Test) {
+	let negInf = F64.FromBits(0xFFF0000000000000u64)
+	let posInf = F64.FromBits(0x7FF0000000000000u64)
+	let nan = F64.FromBits(0x7FF8000000000000u64)
+
+	var fb = Float64Builder.New()
+	fb.Append(nan)
+	fb.Append(3.5)
+	fb.AppendNull()
+	fb.Append(posInf)
+	fb.Append(-2.0)
+	fb.Append(negInf)
+	fb.Append(0.0)
+	let arr = fb.Finish()
+
+	// Min/Max ignore NaN when non-NaN values exist.
+	t.Equal(MustOkProp(t, MinFloat64(.Float64(arr))), .Some(negInf))
+	t.Equal(MustOkProp(t, MaxFloat64(.Float64(arr))), .Some(posInf))
+
+	// All-NaN returns NaN.
+	var nanOnly = Float64Builder.New()
+	nanOnly.Append(nan)
+	nanOnly.AppendNull()
+	match MustOkProp(t, MinFloat64(.Float64(nanOnly.Finish()))) {
+		.Some(v) => t.Assert(v != v)
+		.None => t.Assert(false)
+	}
+
+	// Sort ascending (nulls last): -Inf, -2.0, 0.0, 3.5, +Inf, NaN, null
+	let sorted = MustOkProp(t, SortArray(.Float64(arr), SortOptions.Default()))
+	match sorted.AsFloat64() {
+		.Some(fa) => {
+			t.Equal(fa.Value(0), .Some(negInf))
+			t.Equal(fa.Value(1), .Some(-2.0))
+			t.Equal(fa.Value(2), .Some(0.0))
+			t.Equal(fa.Value(3), .Some(3.5))
+			t.Equal(fa.Value(4), .Some(posInf))
+			match fa.Value(5) {
+				.Some(v) => t.Assert(v != v)
+				.None => t.Assert(false)
+			}
+			t.Equal(fa.Value(6), .None)
+		}
+		.None => t.Assert(false)
+	}
+}
+
+@Test
+fun TestFilterAndTakeOnNestedAndSlicedArrays(t: ^testing.Test) {
+	// Nested List<List<Int64>>
+	var outer = ListBuilder.New(DataType.ListOf(.Int64))
+	var inner0 = ListBuilder.New(.Int64)
+	var v0 = Int64Builder.New()
+	v0.Append(1)
+	v0.Append(2)
+	MustOkProp(t, inner0.AppendValues(.Int64(v0.Finish())))
+	MustOkProp(t, outer.AppendValues(.List(MustOkProp(t, inner0.Finish()))))
+
+	outer.AppendNull()
+
+	var inner2 = ListBuilder.New(.Int64)
+	var v2 = Int64Builder.New()
+	v2.Append(9)
+	MustOkProp(t, inner2.AppendValues(.Int64(v2.Finish())))
+	inner2.AppendNull()
+	MustOkProp(t, outer.AppendValues(.List(MustOkProp(t, inner2.Finish()))))
+
+	var inner3 = ListBuilder.New(.Int64)
+	var v3 = Int64Builder.New()
+	v3.Append(42)
+	MustOkProp(t, inner3.AppendValues(.Int64(v3.Finish())))
+	MustOkProp(t, outer.AppendValues(.List(MustOkProp(t, inner3.Finish()))))
+
+	let nested = MustOkProp(t, outer.Finish())
+
+	// Filter with sliced non-byte-aligned BoolArray mask.
+	var mb = BoolBuilder.New()
+	mb.Append(false)
+	mb.Append(true) // offset 1 -> index 0 of slice: keep row 0
+	mb.AppendNull() // offset 2 -> index 1 of slice: drop row 1 (null mask)
+	mb.Append(false) // offset 3 -> index 2 of slice: drop row 2
+	mb.Append(true) // offset 4 -> index 3 of slice: keep row 3
+	let maskSlice = MustOkProp(t, mb.Finish().Slice(1, 4))
+
+	let filtered = MustOkProp(t, Filter(.List(nested), maskSlice))
+	t.Equal(filtered.Len(), 2)
+	t.Assert(filtered.IsValid(0))
+	t.Assert(filtered.IsValid(1))
+
+	// Take with null index + reorder on List<List<Int64>>.
+	var ti = Int64Builder.New()
+	ti.Append(3)
+	ti.AppendNull()
+	ti.Append(0)
+	let taken = MustOkProp(t, Take(.List(nested), ti.Finish()))
+	t.Equal(taken.Len(), 3)
+	t.Assert(taken.IsValid(0))
+	t.Assert(taken.IsNull(1))
+	t.Assert(taken.IsValid(2))
+
+	// IPC round-trip of deeply nested List<List<Int64>> + Concat.
+	let schema = MustOkProp(t, Schema.New([Field.New("mat", DataType.ListOf(DataType.ListOf(.Int64)), true)]))
+	let rb = MustOkProp(t, RecordBatch.New(schema, [taken]))
+	let wire = MustOkProp(t, EncodeRecordBatch(rb))
+	let dec = MustOkProp(t, DecodeRecordBatch(wire.AsSlice()))
+	t.Assert(dec.Equals(rb))
+
+	// Filter & Take on StructArray with parent nulls.
+	let sf: List[Field] = [Field.New("a", .Int64, true), Field.New("b", .Utf8, true)]
+	var sa = Int64Builder.New()
+	sa.Append(10)
+	sa.Append(20)
+	sa.Append(30)
+	var sb = Utf8Builder.New()
+	MustOkProp(t, sb.Append("x"))
+	MustOkProp(t, sb.Append("y"))
+	MustOkProp(t, sb.Append("z"))
+	var sv = NullBitmapBuilder.New()
+	sv.AppendValid()
+	sv.AppendNull()
+	sv.AppendValid()
+	let st = MustOkProp(t, BuildStructArray(sf, [.Int64(sa.Finish()), .Utf8(sb.Finish())], sv.Finish()))
+
+	var sm = BoolBuilder.New()
+	sm.Append(false)
+	sm.Append(true)
+	sm.Append(true)
+	let stFiltered = MustOkProp(t, Filter(.Struct(st), sm.Finish()))
+	t.Equal(stFiltered.Len(), 2)
+	t.Assert(stFiltered.IsNull(0))
+	t.Assert(stFiltered.IsValid(1))
+
+	var sIdx = Int64Builder.New()
+	sIdx.Append(2)
+	sIdx.AppendNull()
+	sIdx.Append(1)
+	let stTaken = MustOkProp(t, Take(.Struct(st), sIdx.Finish()))
+	t.Equal(stTaken.Len(), 3)
+	t.Assert(stTaken.IsValid(0))
+	t.Assert(stTaken.IsNull(1))
+	t.Assert(stTaken.IsNull(2))
+}
+
+@Test
+fun TestUnsignedAndTemporalComputeAndUnsupportedChecks(t: ^testing.Test) {
+	// SumUInt64 + overflow detection.
+	var ub = UInt64Builder.New()
+	ub.Append(10u64)
+	ub.AppendNull()
+	ub.Append(32u64)
+	t.Equal(MustOkProp(t, SumUInt64(.UInt64(ub.Finish()))), .Some(42u64))
+
+	var uOv = UInt64Builder.New()
+	uOv.Append(0xFFFFFFFFFFFFFFFFu64)
+	uOv.Append(1u64)
+	ExpectPropErr(t, SumUInt64(.UInt64(uOv.Finish())), .Overflow)
+
+	// Date32 + Timestamp Min/Max/Sort/Compare.
+	var db = Date32Builder.New()
+	db.Append(200i32)
+	db.AppendNull()
+	db.Append(-50i32)
+	db.Append(100i32)
+	let dates = db.Finish()
+	t.Equal(MustOkProp(t, MinInt64(.Date32(dates))), .Some(-50))
+	t.Equal(MustOkProp(t, MaxInt64(.Date32(dates))), .Some(200))
+
+	let dIdx = MustOkProp(t, SortIndices(.Date32(dates), SortOptions.Default()))
+	t.Equal(dIdx.Value(0), .Some(2))
+	t.Equal(dIdx.Value(1), .Some(3))
+	t.Equal(dIdx.Value(2), .Some(0))
+	t.Equal(dIdx.Value(3), .Some(1))
+
+	// SortIndices on unsupported types returns .Unsupported.
+	ExpectPropErr(t, SortIndices(.Null(MustOkProp(t, NullArray.New(2))), SortOptions.Default()), .Unsupported)
+
+	// Compare length mismatch and type mismatch rejected.
+	var a1 = Int64Builder.New()
+	a1.Append(1)
+	var a2 = Int64Builder.New()
+	a2.Append(1)
+	a2.Append(2)
+	ExpectPropErr(t, Compare(.Int64(a1.Finish()), .Int64(a2.Finish()), .Eq), .InvalidArgument)
+
+	var f1 = Float64Builder.New()
+	f1.Append(1.0)
+	ExpectPropErr(t, Compare(.Int64(a1.Finish()), .Float64(f1.Finish()), .Eq), .TypeMismatch)
+}
+
+@Test
+fun TestIpcDeepCorruptionUtf8AndNullCount(t: ^testing.Test) {
+	// Encode a simple Utf8 batch and corrupt the UTF-8 payload byte in-place.
+	let schema = MustOkProp(t, Schema.New([Field.New("s", .Utf8, false)]))
+	var ub = Utf8Builder.New()
+	MustOkProp(t, ub.Append("ABCD"))
+	let rb = MustOkProp(t, RecordBatch.New(schema, [.Utf8(ub.Finish())]))
+	let wire = MustOkProp(t, EncodeRecordBatch(rb))
+
+	// Locate "ABCD" in the encoded stream and replace 'A' with invalid UTF-8 lead byte 0xFF.
+	let mutated = List[U8].WithCapacity(wire.Len())
+	mutated.AppendSlice(wire.AsSlice())
+	var found = false
+	var i: I64 = 0
+	for i + 3 < mutated.Len() {
+		if mutated[i] == b'A' && mutated[i + 1] == b'B' && mutated[i + 2] == b'C' && mutated[i + 3] == b'D' {
+			mutated[i] = 0xFFu8
+			found = true
+			break
+		}
+		i += 1
+	}
+	t.Assert(found)
+	ExpectPropErr(t, DecodeRecordBatch(mutated.AsSlice()), .InvalidUtf8)
+
+	// Verify invalid IpcOptions fails closed.
+	var badOpts = IpcOptions.Default()
+	badOpts.maxMessageBytes = 0
+	ExpectPropErr(t, DecodeStreamWithOptions(wire.AsSlice(), badOpts), .InvalidArgument)
+}

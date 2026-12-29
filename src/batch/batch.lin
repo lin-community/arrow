@@ -1,0 +1,187 @@
+//! Apache Arrow `RecordBatch`: schema-validated multi-column tabular batch
+//! supporting zero-copy slicing, column projection, and batch concatenation.
+
+import arrow.schema { ArrowError; ArrowErrorKind; Schema }
+import arrow.array { ArrowArray; ConcatArrays; EmptyArray }
+
+/// Schema-validated two-dimensional columnar batch of equal-length `ArrowArray` columns.
+pub struct RecordBatch {
+	schema: Schema
+	columns: List[ArrowArray]
+	numRows: I64
+}
+
+def RecordBatch: Eq {
+	pub fun Eq(self, other: RecordBatch) -> Bool {
+		self.Equals(other)
+	}
+}
+
+def RecordBatch {
+	/// Constructs a validated `RecordBatch` from `schema` and `columns`.
+	/// Verifies column count, column data types, equal row counts, and non-nullable field constraints.
+	pub fun New(schema: Schema, columns: List[ArrowArray]) -> RecordBatch ! ArrowError {
+		let numRows = if columns.Len() > 0 {
+			columns[0].Len()
+		} else {
+			0
+		}
+		RecordBatch.NewWithRowCount(schema, columns, numRows)
+	}
+
+	/// Constructs a validated `RecordBatch` with an explicit `numRows` (supports 0-column schemas).
+	pub fun NewWithRowCount(schema: Schema, columns: List[ArrowArray], numRows: I64) -> RecordBatch ! ArrowError {
+		if numRows < 0 {
+			return .Err(ArrowError.New(.InvalidArgument, "RecordBatch row count cannot be negative"))
+		}
+		if columns.Len() != schema.NumFields() {
+			return .Err(ArrowError.New(.SchemaMismatch, "RecordBatch column count does not match schema field count"))
+		}
+		var i: I64 = 0
+		for i < columns.Len() {
+			let field = schema.fields[i]
+			let col = columns[i]
+			if col.DataType() != field.dataType {
+				return .Err(ArrowError.New(.TypeMismatch, "column type mismatch for field: " + field.name))
+			}
+			if col.Len() != numRows {
+				return .Err(ArrowError.New(.SchemaMismatch, "column length mismatch for field: " + field.name))
+			}
+			if !field.nullable && col.NullCount() > 0 {
+				return .Err(ArrowError.New(.NullabilityViolation, "non-nullable field contains nulls: " + field.name))
+			}
+			i += 1
+		}
+		.Ok(RecordBatch{ schema: schema; columns: columns; numRows: numRows })
+	}
+
+	/// Constructs an empty (0-row) `RecordBatch` conforming to `schema`.
+	pub fun Empty(schema: Schema) -> RecordBatch ! ArrowError {
+		let cols = List[ArrowArray].WithCapacity(schema.NumFields())
+		var i: I64 = 0
+		for i < schema.NumFields() {
+			cols.Push(try EmptyArray(schema.fields[i].dataType))
+			i += 1
+		}
+		RecordBatch.NewWithRowCount(schema, cols, 0)
+	}
+
+	pub fun Schema(self) -> Schema {
+		self.schema
+	}
+
+	pub fun NumRows(self) -> I64 {
+		self.numRows
+	}
+
+	pub fun NumColumns(self) -> I64 {
+		self.columns.Len()
+	}
+
+	pub fun Columns(self) -> List[ArrowArray] {
+		self.columns
+	}
+
+	pub fun Column(self, index: I64) -> ?ArrowArray {
+		if index < 0 || index >= self.columns.Len() {
+			return .None
+		}
+		.Some(self.columns[index])
+	}
+
+	pub fun ColumnByName(self, name: String) -> ?ArrowArray {
+		match self.schema.IndexOf(name) {
+			.Some(idx) => .Some(self.columns[idx])
+			.None => .None
+		}
+	}
+
+	/// Returns a zero-copy horizontal slice `[offset .. offset + length)` across all columns.
+	pub fun Slice(self, offset: I64, length: I64) -> RecordBatch ! ArrowError {
+		if offset < 0 || length < 0 || offset > self.numRows || length > self.numRows - offset {
+			return .Err(ArrowError.New(.OutOfBounds, "RecordBatch slice out of bounds"))
+		}
+		let slicedCols = List[ArrowArray].WithCapacity(self.columns.Len())
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			slicedCols.Push(try self.columns[i].Slice(offset, length))
+			i += 1
+		}
+		.Ok(RecordBatch{ schema: self.schema; columns: slicedCols; numRows: length })
+	}
+
+	/// Projects this batch onto the columns specified by `indices` (zero-copy).
+	pub fun Project(self, indices: Slice[I64]) -> RecordBatch ! ArrowError {
+		let newSchema = try self.schema.Project(indices)
+		let cols = List[ArrowArray].WithCapacity(indices.Len())
+		var i: I64 = 0
+		for i < indices.Len() {
+			cols.Push(self.columns[indices[i]])
+			i += 1
+		}
+		RecordBatch.NewWithRowCount(newSchema, cols, self.numRows)
+	}
+
+	/// Projects this batch onto the columns specified by field `names` (zero-copy).
+	pub fun ProjectByNames(self, names: Slice[String]) -> RecordBatch ! ArrowError {
+		let indices = List[I64].WithCapacity(names.Len())
+		var i: I64 = 0
+		for i < names.Len() {
+			match self.schema.IndexOf(names[i]) {
+				.Some(idx) => indices.Push(idx)
+				.None => return .Err(ArrowError.New(.SchemaMismatch, "field not found in RecordBatch schema: " + names[i]))
+			}
+			i += 1
+		}
+		self.Project(indices.AsSlice())
+	}
+
+	/// Concatenates one or more `RecordBatch` values with identical schemas vertically.
+	pub fun Concat(batches: Slice[RecordBatch]) -> RecordBatch ! ArrowError {
+		if batches.Len() == 0 {
+			return .Err(ArrowError.New(.InvalidArgument, "RecordBatch.Concat requires at least one batch"))
+		}
+		let schema = batches[0].schema
+		var totalRows: I64 = 0
+		var b: I64 = 0
+		for b < batches.Len() {
+			if batches[b].schema != schema {
+				return .Err(ArrowError.New(.SchemaMismatch, "RecordBatch.Concat schema mismatch"))
+			}
+			totalRows += batches[b].numRows
+			b += 1
+		}
+		if batches.Len() == 1 {
+			return .Ok(batches[0])
+		}
+		let numCols = schema.NumFields()
+		let mergedCols = List[ArrowArray].WithCapacity(numCols)
+		var c: I64 = 0
+		for c < numCols {
+			let colChunks = List[ArrowArray].WithCapacity(batches.Len())
+			var k: I64 = 0
+			for k < batches.Len() {
+				colChunks.Push(batches[k].columns[c])
+				k += 1
+			}
+			mergedCols.Push(try ConcatArrays(colChunks.AsSlice()))
+			c += 1
+		}
+		RecordBatch.NewWithRowCount(schema, mergedCols, totalRows)
+	}
+
+	pub fun Equals(self, other: RecordBatch) -> Bool {
+		if self.schema != other.schema || self.numRows != other.numRows ||
+				self.columns.Len() != other.columns.Len() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			if !self.columns[i].Equals(other.columns[i]) {
+				return false
+			}
+			i += 1
+		}
+		true
+	}
+}

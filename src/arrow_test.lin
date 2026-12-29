@@ -1,0 +1,665 @@
+//! Comprehensive unit & boundary tests for `arrow` root facade:
+//! Schema/DataType, 64-byte Buffer, LSB-first NullBitmap, Typed & Nested Arrays,
+//! RecordBatch, and Vectorized Compute Kernels.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ExpectErrKind[T](t: ^testing.Test, res: T ! ArrowError, expected: ArrowErrorKind) {
+	match res {
+		.Ok(_) => t.Assert(false)
+		.Err(e) => t.Equal(e.kind, expected)
+	}
+}
+
+fun MustOk[T](t: ^testing.Test, res: T ! ArrowError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Assert(false)
+			panic e.ToString()
+		}
+	}
+}
+
+// ============================================================================
+// 1. Type System & Schema Tests
+// ============================================================================
+
+@Test
+fun TestDataTypeAndSchemaOperations(t: ^testing.Test) {
+	let fId = Field.New("id", .Int64, false).WithMetadata([KeyValue.New("pk", "true")])
+	let fScore = Field.New("score", .Float64, true)
+	let fTags = Field.New("tags", DataType.ListOf(.Utf8), true)
+	let fMeta = Field.New(
+		"meta",
+		DataType.StructOf([
+			Field.New("ts", DataType.TimestampOf(.Nanosecond, .Some("UTC")), false),
+			Field.New("day", .Date32, true),
+		]),
+		true,
+	)
+
+	t.Assert(fId.dataType.IsNumeric())
+	t.Assert(fId.dataType.IsFixedWidth())
+	t.Assert(!fId.dataType.IsNested())
+	t.Equal(fId.dataType.ByteWidth(), .Some(8))
+	t.Equal(fTags.dataType.ByteWidth(), .None)
+	t.Assert(fTags.dataType.IsNested())
+	t.Assert(fMeta.dataType.IsNested())
+	t.Equal(fId.GetMetadata("pk"), .Some("true"))
+	t.Equal(fId.GetMetadata("missing"), .None)
+	t.Equal(fTags.dataType.ToString(), "List<Utf8>")
+	t.Equal(DataType.TimestampOf(.Millisecond, .Some("UTC")).ToString(), "Timestamp(ms, UTC)")
+
+	let schema = MustOk(t, Schema.NewWithMetadata([fId, fScore, fTags, fMeta], [KeyValue.New("source", "lin-arrow")]))
+	t.Equal(schema.NumFields(), 4)
+	t.Equal(schema.IndexOf("score"), .Some(1))
+	t.Equal(schema.IndexOf("nope"), .None)
+	t.Equal(schema.GetMetadata("source"), .Some("lin-arrow"))
+
+	match schema.FieldByName("tags") {
+		.Some(f) => t.Equal(f.dataType, DataType.ListOf(.Utf8))
+		.None => t.Assert(false)
+	}
+
+	let projIdx: List[I64] = [3, 0]
+	let projected = MustOk(t, schema.Project(projIdx.AsSlice()))
+	t.Equal(projected.NumFields(), 2)
+	t.Equal(projected.IndexOf("meta"), .Some(0))
+	t.Equal(projected.IndexOf("id"), .Some(1))
+
+	let projNames: List[String] = ["meta", "id"]
+	let projectedByName = MustOk(t, schema.ProjectByNames(projNames.AsSlice()))
+	t.Assert(projected == projectedByName)
+
+	// Out-of-bounds projection and unknown name fail cleanly.
+	let badIdx: List[I64] = [99]
+	ExpectErrKind(t, schema.Project(badIdx.AsSlice()), .OutOfBounds)
+	let badNames: List[String] = ["missing"]
+	ExpectErrKind(t, schema.ProjectByNames(badNames.AsSlice()), .SchemaMismatch)
+
+	// Excessive nesting depth fails closed.
+	var deep: DataType = .Int64
+	var d: I64 = 0
+	for d < MAX_SCHEMA_DEPTH + 2 {
+		deep = DataType.ListOf(deep)
+		d += 1
+	}
+	ExpectErrKind(t, Schema.New([Field.New("deep", deep, true)]), .LimitExceeded)
+}
+
+// ============================================================================
+// 2. Buffer Alignment & LSB-First NullBitmap Slicing Tests
+// ============================================================================
+
+@Test
+fun TestBufferAlignmentAndZeroCopySlice(t: ^testing.Test) {
+	t.Equal(MustOk(t, AlignUp(0, 64)), 0)
+	t.Equal(MustOk(t, AlignUp(1, 64)), 64)
+	t.Equal(MustOk(t, AlignUp(64, 64)), 64)
+	t.Equal(MustOk(t, AlignUp(65, 64)), 128)
+	ExpectErrKind(t, AlignUp(-1, 64), .InvalidArgument)
+	ExpectErrKind(t, AlignUp(9223372036854775807, 64), .Overflow)
+
+	let bb = BufferBuilder.New()
+	bb.AppendI64(-42)
+	bb.AppendF64(3.141592653589793)
+	bb.AppendU32(0xDEADBEEFu32)
+	bb.AppendI16(-1234i16)
+	let buf = bb.Finish()
+
+	t.Equal(buf.Len(), 22)
+	t.Equal(buf.PaddedLen() % ARROW_ALIGNMENT, 0)
+	t.Equal(buf.GetI64(0), .Some(-42))
+	t.Equal(buf.GetF64(8), .Some(3.141592653589793))
+	t.Equal(buf.GetU32(16), .Some(0xDEADBEEFu32))
+	t.Equal(buf.GetI16(20), .Some(-1234i16))
+	t.Equal(buf.GetI32(20), .None)
+
+	// Zero-copy chained slicing.
+	let sub1 = MustOk(t, buf.Slice(8, 14))
+	t.Equal(sub1.Offset(), 8)
+	t.Equal(sub1.GetF64(0), .Some(3.141592653589793))
+	let sub2 = MustOk(t, sub1.Slice(8, 6))
+	t.Equal(sub2.Offset(), 16)
+	t.Equal(sub2.GetU32(0), .Some(0xDEADBEEFu32))
+	t.Equal(sub2.GetI16(4), .Some(-1234i16))
+	ExpectErrKind(t, sub2.Slice(5, 2), .OutOfBounds)
+}
+
+@Test
+fun TestNullBitmapLsbFirstAndBitOffsetSlicing(t: ^testing.Test) {
+	// Build 150-bit pattern (crosses multiple 64-bit words and partial bytes):
+	// valid iff (i % 3 != 0) && (i % 7 != 0)
+	var b = NullBitmapBuilder.WithCapacity(150)
+	var expectedValid: I64 = 0
+	var i: I64 = 0
+	for i < 150 {
+		let v = i % 3 != 0 && i % 7 != 0
+		b.Append(v)
+		if v {
+			expectedValid += 1
+		}
+		i += 1
+	}
+	let bm = b.FinishAlways()
+	t.Equal(bm.Len(), 150)
+	t.Equal(bm.ValidCount(), expectedValid)
+	t.Equal(bm.NullCount(), 150 - expectedValid)
+
+	// Verify LSB-first raw byte 0 explicitly:
+	// i=0(0), 1(1), 2(1), 3(0), 4(1), 5(1), 6(0), 7(0) => 0b00110110 = 0x36
+	t.Equal(bm.Buffer().ByteAt(0), .Some(0x36u8))
+
+	// Slice at multiple non-byte-aligned bit offsets and verify every bit + NullCount + PackAligned.
+	let offsets: List[I64] = [0, 1, 3, 7, 13, 63, 65, 140]
+	let lengths: List[I64] = [150, 149, 130, 80, 77, 68, 70, 10]
+	var c: I64 = 0
+	for c < offsets.Len() {
+		let off = offsets[c]
+		let ln = lengths[c]
+		let sliced = MustOk(t, bm.Slice(off, ln))
+		t.Equal(sliced.BitOffset(), off)
+		t.Equal(sliced.Len(), ln)
+		var expNulls: I64 = 0
+		var k: I64 = 0
+		for k < ln {
+			let want = (off + k) % 3 != 0 && (off + k) % 7 != 0
+			t.Equal(sliced.IsValid(k), want)
+			t.Equal(sliced.IsNull(k), !want)
+			if !want {
+				expNulls += 1
+			}
+			k += 1
+		}
+		t.Equal(sliced.NullCount(), expNulls)
+
+		// Chained slice on already-sliced bitmap.
+		if ln >= 5 {
+			let sub = MustOk(t, sliced.Slice(2, ln - 4))
+			t.Equal(sub.BitOffset(), off + 2)
+			t.Equal(sub.IsValid(0), bm.IsValid(off + 2))
+		}
+
+		// PackAligned re-bases bitOffset to 0 while keeping exact logical equality.
+		let packedBuf = sliced.PackAligned()
+		let repacked = MustOk(t, NullBitmap.New(packedBuf, 0, ln))
+		t.Equal(repacked.BitOffset(), 0)
+		t.Assert(repacked.Equals(sliced))
+		c += 1
+	}
+
+	// Short buffer rejected.
+	ExpectErrKind(t, NullBitmap.New(Buffer.Empty(), 0, 1), .OutOfBounds)
+}
+
+// ============================================================================
+// 3. Typed Arrays, Nested Arrays (List / Struct), Slicing & Concat Tests
+// ============================================================================
+
+@Test
+fun TestBoolAndUtf8AndBinarySlicing(t: ^testing.Test) {
+	// Bit-packed BoolArray sliced at non-byte-aligned offset.
+	var bb = BoolBuilder.New()
+	var i: I64 = 0
+	for i < 20 {
+		if i % 5 == 0 {
+			bb.AppendNull()
+		} else {
+			bb.Append(i % 2 == 1)
+		}
+		i += 1
+	}
+	let bools = bb.Finish()
+	let bSlice = MustOk(t, bools.Slice(3, 11))
+	t.Equal(bSlice.BitOffset(), 3)
+	t.Equal(bSlice.Len(), 11)
+	var k: I64 = 0
+	for k < 11 {
+		let origIdx = 3 + k
+		if origIdx % 5 == 0 {
+			t.Equal(bSlice.Value(k), .None)
+		} else {
+			t.Equal(bSlice.Value(k), .Some(origIdx % 2 == 1))
+		}
+		k += 1
+	}
+
+	// Utf8Array with ASCII, empty string, CJK, emoji, nulls, and chained zero-copy slices.
+	var ub = Utf8Builder.New()
+	MustOk(t, ub.Append("alpha"))
+	ub.AppendNull()
+	MustOk(t, ub.Append(""))
+	MustOk(t, ub.Append("你好Arrow"))
+	MustOk(t, ub.Append("🚀columnar"))
+	let utf8 = ub.Finish()
+	let uSlice = MustOk(t, utf8.Slice(1, 4))
+	t.Equal(uSlice.Value(0), .None)
+	t.Equal(uSlice.Value(1), .Some(""))
+	t.Equal(uSlice.Value(2), .Some("你好Arrow"))
+	t.Equal(uSlice.Value(3), .Some("🚀columnar"))
+
+	let uSlice2 = MustOk(t, uSlice.Slice(2, 2))
+	t.Equal(uSlice2.NullCount(), 0)
+	t.Equal(uSlice2.Value(0), .Some("你好Arrow"))
+	t.Equal(uSlice2.Value(1), .Some("🚀columnar"))
+
+	// Invalid UTF-8 rejected in Utf8Array.New!
+	let offB = BufferBuilder.New()
+	offB.AppendI32(0i32)
+	offB.AppendI32(2i32)
+	let badUtf8: List[U8] = [0xFFu8, 0xFEu8]
+	ExpectErrKind(t, Utf8Array.New(offB.Finish(), Buffer.FromBytes(badUtf8.AsSlice()), 1, .None), .InvalidUtf8)
+
+	// BinaryArray accepts arbitrary raw bytes including 0x00 and 0xFF.
+	var binB = BinaryBuilder.New()
+	let raw1: List[U8] = [0x00u8, 0xFFu8, 0x7Fu8]
+	MustOk(t, binB.Append(raw1.AsSlice()))
+	binB.AppendNull()
+	let raw2: List[U8] = [0xDEu8, 0xADu8]
+	MustOk(t, binB.Append(raw2.AsSlice()))
+	let binArr = binB.Finish()
+	let binSlice = MustOk(t, binArr.Slice(1, 2))
+	t.Equal(binSlice.Value(0), .None)
+	match binSlice.Value(1) {
+		.Some(bs) => {
+			t.Equal(bs.Len(), 2)
+			t.Equal(bs[0], 0xDEu8)
+			t.Equal(bs[1], 0xADu8)
+		}
+		.None => t.Assert(false)
+	}
+}
+
+@Test
+fun TestNestedListAndStructArraysAndSlicing(t: ^testing.Test) {
+	// List<Int64>: [[10, null, 20], null, [], [30, 40]]
+	var lb = ListBuilder.New(.Int64)
+
+	var item0 = Int64Builder.New()
+	item0.Append(10)
+	item0.AppendNull()
+	item0.Append(20)
+	MustOk(t, lb.AppendValues(.Int64(item0.Finish())))
+
+	lb.AppendNull()
+
+	let item2 = Int64Builder.New()
+	MustOk(t, lb.AppendValues(.Int64(item2.Finish())))
+
+	var item3 = Int64Builder.New()
+	item3.Append(30)
+	item3.Append(40)
+	MustOk(t, lb.AppendValues(.Int64(item3.Finish())))
+
+	let listArr = MustOk(t, lb.Finish())
+	t.Equal(listArr.Len(), 4)
+	t.Equal(listArr.NullCount(), 1)
+
+	let slicedList = MustOk(t, listArr.Slice(1, 3))
+	t.Equal(slicedList.Len(), 3)
+	t.Assert(slicedList.IsNull(0))
+	match slicedList.Value(1) {
+		.Some(arr) => t.Equal(arr.Len(), 0)
+		.None => t.Assert(false)
+	}
+	match slicedList.Value(2) {
+		.Some(arr) => match arr.AsInt64() {
+			.Some(i64a) => {
+				t.Equal(i64a.Len(), 2)
+				t.Equal(i64a.Value(0), .Some(30))
+				t.Equal(i64a.Value(1), .Some(40))
+			}
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+
+	// Struct<k: Utf8, v: Int64> with parent validity bitmap!
+	var kb = Utf8Builder.New()
+	MustOk(t, kb.Append("a"))
+	MustOk(t, kb.Append("ignored_null_row"))
+	MustOk(t, kb.Append("c"))
+	var vb = Int64Builder.New()
+	vb.Append(1)
+	vb.Append(999)
+	vb.AppendNull()
+
+	var pVal = NullBitmapBuilder.New()
+	pVal.AppendValid()
+	pVal.AppendNull()
+	pVal.AppendValid()
+
+	let sFields: List[Field] = [Field.New("k", .Utf8, false), Field.New("v", .Int64, true)]
+	let st = MustOk(t, BuildStructArray(sFields, [.Utf8(kb.Finish()), .Int64(vb.Finish())], pVal.Finish()))
+	t.Equal(st.Len(), 3)
+	t.Equal(st.NullCount(), 1)
+	t.Assert(st.IsValid(0))
+	t.Assert(st.IsNull(1))
+	t.Assert(st.IsValid(2))
+
+	let stSlice = MustOk(t, st.Slice(1, 2))
+	t.Equal(stSlice.Len(), 2)
+	t.Assert(stSlice.IsNull(0))
+	t.Assert(stSlice.IsValid(1))
+	match stSlice.ColumnByName("k") {
+		.Some(col) => match col.AsUtf8() {
+			.Some(u) => t.Equal(u.Value(1), .Some("c"))
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+}
+
+// ============================================================================
+// 4. RecordBatch Tests (Validation, Slice, Project, Concat)
+// ============================================================================
+
+@Test
+fun TestRecordBatchOperations(t: ^testing.Test) {
+	let schema = MustOk(t, Schema.New([
+		Field.New("id", .Int64, false), Field.New("name", .Utf8, true),
+		Field.New("val", .Float64, true),
+	]))
+
+	var id1 = Int64Builder.New()
+	id1.Append(1)
+	id1.Append(2)
+	id1.Append(3)
+	var n1 = Utf8Builder.New()
+	MustOk(t, n1.Append("one"))
+	n1.AppendNull()
+	MustOk(t, n1.Append("three"))
+	var v1 = Float64Builder.New()
+	v1.Append(10.5)
+	v1.Append(20.5)
+	v1.AppendNull()
+
+	let b1 = MustOk(t, RecordBatch.New(schema, [.Int64(id1.Finish()), .Utf8(n1.Finish()), .Float64(v1.Finish())]))
+	t.Equal(b1.NumRows(), 3)
+	t.Equal(b1.NumColumns(), 3)
+
+	// Non-nullable field violation rejected.
+	var badId = Int64Builder.New()
+	badId.AppendNull()
+	var nBad = Utf8Builder.New()
+	MustOk(t, nBad.Append("x"))
+	var vBad = Float64Builder.New()
+	vBad.Append(1.0)
+	ExpectErrKind(
+		t,
+		RecordBatch.New(schema, [.Int64(badId.Finish()), .Utf8(nBad.Finish()), .Float64(vBad.Finish())]),
+		.NullabilityViolation,
+	)
+
+	// Slice + Project + Concat.
+	let s1 = MustOk(t, b1.Slice(1, 2))
+	let s2 = MustOk(t, b1.Slice(0, 2))
+	let batches: List[RecordBatch] = [s1, s2]
+	let merged = MustOk(t, RecordBatch.Concat(batches.AsSlice()))
+	t.Equal(merged.NumRows(), 4)
+	match merged.ColumnByName("id") {
+		.Some(col) => match col.AsInt64() {
+			.Some(a) => {
+				t.Equal(a.Value(0), .Some(2))
+				t.Equal(a.Value(1), .Some(3))
+				t.Equal(a.Value(2), .Some(1))
+				t.Equal(a.Value(3), .Some(2))
+			}
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+
+	let projCols: List[String] = ["val", "id"]
+	let projected = MustOk(t, merged.ProjectByNames(projCols.AsSlice()))
+	t.Equal(projected.NumColumns(), 2)
+	t.Equal(projected.Schema().IndexOf("val"), .Some(0))
+	t.Equal(projected.Schema().IndexOf("id"), .Some(1))
+
+	// Empty batch matches schema with 0 rows.
+	let empty = MustOk(t, RecordBatch.Empty(schema))
+	t.Equal(empty.NumRows(), 0)
+	t.Equal(empty.NumColumns(), 3)
+}
+
+// ============================================================================
+// 5. Vectorized Compute Kernels Tests
+// ============================================================================
+
+@Test
+fun TestCompareAndKleeneBooleanKernels(t: ^testing.Test) {
+	var lb = Int64Builder.New()
+	lb.Append(10)
+	lb.Append(20)
+	lb.AppendNull()
+	lb.Append(40)
+	lb.Append(50)
+	let left = lb.Finish()
+
+	var rb = Int64Builder.New()
+	rb.Append(10)
+	rb.Append(25)
+	rb.Append(30)
+	rb.AppendNull()
+	rb.Append(45)
+	let right = rb.Finish()
+
+	let eqMask = MustOk(t, Compare(.Int64(left), .Int64(right), .Eq))
+	t.Equal(eqMask.Value(0), .Some(true))
+	t.Equal(eqMask.Value(1), .Some(false))
+	t.Equal(eqMask.Value(2), .None)
+	t.Equal(eqMask.Value(3), .None)
+	t.Equal(eqMask.Value(4), .Some(false))
+
+	let ltMask = MustOk(t, Compare(.Int64(left), .Int64(right), .Lt))
+	t.Equal(ltMask.Value(0), .Some(false))
+	t.Equal(ltMask.Value(1), .Some(true))
+	t.Equal(ltMask.Value(2), .None)
+	t.Equal(ltMask.Value(3), .None)
+	t.Equal(ltMask.Value(4), .Some(false))
+
+	let gtScalar = CompareInt64Scalar(left, .Ge, 20)
+	t.Equal(gtScalar.Value(0), .Some(false))
+	t.Equal(gtScalar.Value(1), .Some(true))
+	t.Equal(gtScalar.Value(2), .None)
+	t.Equal(gtScalar.Value(3), .Some(true))
+	t.Equal(gtScalar.Value(4), .Some(true))
+
+	// Kleene logic: false AND null => false, true OR null => true.
+	var ka = BoolBuilder.New()
+	ka.Append(false)
+	ka.Append(true)
+	ka.AppendNull()
+	ka.AppendNull()
+	var kb = BoolBuilder.New()
+	kb.AppendNull()
+	kb.AppendNull()
+	kb.Append(false)
+	kb.Append(true)
+
+	let andRes = MustOk(t, And(ka.Finish(), kb.Finish()))
+	t.Equal(andRes.Value(0), .Some(false))
+	t.Equal(andRes.Value(1), .None)
+	t.Equal(andRes.Value(2), .Some(false))
+	t.Equal(andRes.Value(3), .None)
+
+	let orRes = MustOk(t, Or(ka.Finish(), kb.Finish()))
+	t.Equal(orRes.Value(0), .None)
+	t.Equal(orRes.Value(1), .Some(true))
+	t.Equal(orRes.Value(2), .None)
+	t.Equal(orRes.Value(3), .Some(true))
+
+	let notRes = Not(orRes)
+	t.Equal(notRes.Value(0), .None)
+	t.Equal(notRes.Value(1), .Some(false))
+	t.Equal(notRes.Value(2), .None)
+	t.Equal(notRes.Value(3), .Some(false))
+}
+
+@Test
+fun TestFilterTakeAggregationsAndSort(t: ^testing.Test) {
+	let schema = MustOk(t, Schema.New([
+		Field.New("id", .Int64, false),
+		Field.New("score", .Float64, true),
+		Field.New("tag", .Utf8, true),
+	]))
+
+	var idB = Int64Builder.New()
+	idB.Append(1)
+	idB.Append(2)
+	idB.Append(3)
+	idB.Append(4)
+	idB.Append(5)
+	idB.Append(6)
+
+	var scB = Float64Builder.New()
+	scB.Append(30.0)
+	scB.AppendNull()
+	scB.Append(10.0)
+	scB.Append(30.0)
+	scB.Append(50.0)
+	scB.Append(20.0)
+
+	var tagB = Utf8Builder.New()
+	MustOk(t, tagB.Append("first30"))
+	MustOk(t, tagB.Append("nullRow"))
+	MustOk(t, tagB.Append("ten"))
+	MustOk(t, tagB.Append("second30"))
+	MustOk(t, tagB.Append("fifty"))
+	tagB.AppendNull()
+
+	let batch = MustOk(t, RecordBatch.New(schema, [.Int64(idB.Finish()), .Float64(scB.Finish()), .Utf8(tagB.Finish())]))
+
+	// Aggregations on score column (null-aware).
+	let scoreCol = match batch.ColumnByName("score") {
+		.Some(c) => c
+		.None => panic "missing score"
+	}
+	t.Equal(CountValid(scoreCol), 5)
+	t.Equal(CountNull(scoreCol), 1)
+	t.Equal(MustOk(t, SumFloat64(scoreCol)), .Some(140.0))
+	t.Equal(MustOk(t, MinFloat64(scoreCol)), .Some(10.0))
+	t.Equal(MustOk(t, MaxFloat64(scoreCol)), .Some(50.0))
+	t.Equal(MustOk(t, Mean(scoreCol)), .Some(28.0))
+
+	// Signed int aggregations + overflow check.
+	let idCol = match batch.ColumnByName("id") {
+		.Some(c) => c
+		.None => panic "missing id"
+	}
+	t.Equal(MustOk(t, SumInt64(idCol)), .Some(21))
+	t.Equal(MustOk(t, MinInt64(idCol)), .Some(1))
+	t.Equal(MustOk(t, MaxInt64(idCol)), .Some(6))
+
+	var ovB = Int64Builder.New()
+	ovB.Append(9223372036854775807)
+	ovB.Append(1)
+	ExpectErrKind(t, SumInt64(.Int64(ovB.Finish())), .Overflow)
+
+	// All-null array returns .Ok(.None) for aggregations.
+	var allNull = Float64Builder.New()
+	allNull.AppendNull()
+	allNull.AppendNull()
+	t.Equal(MustOk(t, SumFloat64(.Float64(allNull.Finish()))), .None)
+	t.Equal(MustOk(t, Mean(.Float64(allNull.Finish()))), .None)
+	t.Equal(MustOk(t, MinFloat64(.Float64(allNull.Finish()))), .None)
+	t.Equal(MustOk(t, MaxFloat64(.Float64(allNull.Finish()))), .None)
+
+	// FilterBatch: keep score >= 20.0 (null score produces null mask -> dropped).
+	let mask = match scoreCol.AsFloat64() {
+		.Some(fa) => CompareFloat64Scalar(fa, .Ge, 20.0)
+		.None => panic "expected float64"
+	}
+	let filtered = MustOk(t, FilterBatch(batch, mask))
+	t.Equal(filtered.NumRows(), 4)
+	match filtered.ColumnByName("id") {
+		.Some(c) => match c.AsInt64() {
+			.Some(a) => {
+				t.Equal(a.Value(0), .Some(1))
+				t.Equal(a.Value(1), .Some(4))
+				t.Equal(a.Value(2), .Some(5))
+				t.Equal(a.Value(3), .Some(6))
+			}
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+
+	// Stable SortBatchByName ascending (nulls last):
+	// Expected score order: 10.0 (id=3), 20.0 (id=6), 30.0 (id=1), 30.0 (id=4), 50.0 (id=5), null (id=2).
+	let sortedAsc = MustOk(t, SortBatchByName(batch, "score", SortOptions.Default()))
+	match sortedAsc.ColumnByName("id") {
+		.Some(c) => match c.AsInt64() {
+			.Some(a) => {
+				t.Equal(a.Value(0), .Some(3))
+				t.Equal(a.Value(1), .Some(6))
+				t.Equal(a.Value(2), .Some(1)) // stable tie-break!
+				t.Equal(a.Value(3), .Some(4))
+				t.Equal(a.Value(4), .Some(5))
+				t.Equal(a.Value(5), .Some(2)) // null last
+			}
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+
+	// Sort descending with nullsFirst = true:
+	// Expected order: null (id=2), 50.0 (id=5), 30.0 (id=1), 30.0 (id=4), 20.0 (id=6), 10.0 (id=3).
+	let sortedDesc = MustOk(t, SortBatchByName(batch, "score", SortOptions{ descending: true; nullsFirst: true }))
+	match sortedDesc.ColumnByName("id") {
+		.Some(c) => match c.AsInt64() {
+			.Some(a) => {
+				t.Equal(a.Value(0), .Some(2))
+				t.Equal(a.Value(1), .Some(5))
+				t.Equal(a.Value(2), .Some(1)) // stable tie-break!
+				t.Equal(a.Value(3), .Some(4))
+				t.Equal(a.Value(4), .Some(6))
+				t.Equal(a.Value(5), .Some(3))
+			}
+			.None => t.Assert(false)
+		}
+		.None => t.Assert(false)
+	}
+
+	// Take with null index + duplicate indices + out-of-bounds rejection.
+	var idxB = Int64Builder.New()
+	idxB.Append(4)
+	idxB.AppendNull()
+	idxB.Append(0)
+	idxB.Append(4)
+	let taken = MustOk(t, Take(scoreCol, idxB.Finish()))
+	match taken.AsFloat64() {
+		.Some(fa) => {
+			t.Equal(fa.Len(), 4)
+			t.Equal(fa.Value(0), .Some(50.0))
+			t.Equal(fa.Value(1), .None)
+			t.Equal(fa.Value(2), .Some(30.0))
+			t.Equal(fa.Value(3), .Some(50.0))
+		}
+		.None => t.Assert(false)
+	}
+
+	var badTake = Int64Builder.New()
+	badTake.Append(99)
+	ExpectErrKind(t, Take(scoreCol, badTake.Finish()), .OutOfBounds)
+	var negTake = Int64Builder.New()
+	negTake.Append(-1)
+	ExpectErrKind(t, Take(scoreCol, negTake.Finish()), .OutOfBounds)
+
+	// Utf8 min/max + scalar compare.
+	let tagCol = match batch.ColumnByName("tag") {
+		.Some(c) => match c.AsUtf8() {
+			.Some(u) => u
+			.None => panic "expected utf8"
+		}
+		.None => panic "missing tag"
+	}
+	t.Equal(MinUtf8(tagCol), .Some("fifty"))
+	t.Equal(MaxUtf8(tagCol), .Some("ten"))
+	let tagEq = CompareUtf8Scalar(tagCol, .Eq, "ten")
+	t.Equal(tagEq.Value(2), .Some(true))
+	t.Equal(tagEq.Value(5), .None)
+}
