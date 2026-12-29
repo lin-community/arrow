@@ -1,6 +1,6 @@
 [package]
 name = "arrow"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin Apache Arrow columnar memory format, zero-copy buffers & validity bitmaps, typed & nested arrays, RecordBatch, Arrow IPC stream/file codec, and vectorized compute kernels."
