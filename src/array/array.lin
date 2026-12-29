@@ -1,8 +1,8 @@
 //! Apache Arrow typed columnar arrays, nested arrays (`ListArray`, `StructArray`),
 //! and unified `Array` enum with O(1) zero-copy slicing.
 
-import arrow.schema { ArrowError; ArrowErrorKind; DataType; Field; IsValidUtf8; TimeUnit }
-import arrow.buffer { BitCeilBytes; Buffer; BufferBuilder; GetBit; NullBitmap }
+import arrow.schema { ArrowError; DataType; Field; IsValidUtf8; TimeUnit }
+import arrow.buffer { BitCeilBytes; Buffer; BufferBuilder; GetBit; NullBitmap; ReadU32LEFast }
 
 fun ValidateValidity(validity: ?NullBitmap, len: I64) -> Unit ! ArrowError {
 	match validity {
@@ -85,13 +85,11 @@ fun ValidateOffsets(offsets: Buffer, len: I64, dataLen: I64) -> Unit ! ArrowErro
 	if offsets.Len() < expectedBytes {
 		return .Err(ArrowError.New(.InvalidOffset, "offsets buffer shorter than (len + 1) * 4"))
 	}
+	let raw = offsets.AsSlice()
 	var prev: I32 = 0
 	var i: I64 = 0
 	for i <= len {
-		let cur = match offsets.GetI32(i * 4) {
-			.Some(v) => v
-			.None => return .Err(ArrowError.New(.InvalidOffset, "failed to read offset"))
-		}
+		let cur = ReadU32LEFast(raw, i * 4) as I32
 		if cur < 0 || cur as I64 > dataLen {
 			return .Err(ArrowError.New(.InvalidOffset, "offset out of bounds of child/data buffer"))
 		}
@@ -250,23 +248,10 @@ def BoolArray {
 		if self.len == 0 {
 			return Buffer.Empty()
 		}
-		let numBytes = BitCeilBytes(self.len)
-		let out = BufferBuilder.WithCapacity(numBytes)
-		var byteIdx: I64 = 0
-		for byteIdx < numBytes {
-			var acc: U8 = 0u8
-			var bit: I64 = 0
-			for bit < 8 {
-				let idx = byteIdx * 8 + bit
-				if idx < self.len && GetBit(self.values, self.bitOffset + idx) {
-					acc = acc | (1u8 << (bit as U8))
-				}
-				bit += 1
-			}
-			out.AppendU8(acc)
-			byteIdx += 1
+		match NullBitmap.New(self.values, self.bitOffset, self.len) {
+			.Ok(bm) => bm.PackAligned()
+			.Err(_) => Buffer.Empty()
 		}
-		out.Finish()
 	}
 
 	pub fun Equals(self, other: BoolArray) -> Bool {
@@ -1624,27 +1609,49 @@ def Utf8Array {
 		try ValidateOffsets(offsets, len, data.Len())
 		try ValidateValidity(validity, len)
 		let offView = try offsets.Slice(0, (len + 1) * 4)
+		let offRaw = offView.AsSlice()
 		let raw = data.AsSlice()
-		var i: I64 = 0
-		for i < len {
-			let start = match offView.GetI32(i * 4) {
-				.Some(v) => v as I64
-				.None => return .Err(ArrowError.New(.InvalidOffset, "missing start offset"))
+		let normVal = NormalizeValidity(validity)
+		if len > 0 {
+			match normVal {
+				.None => {
+					// Fast path: validate entire contiguous span once via SIMD U8x16, then ensure no boundary splits a multi-byte char.
+					let first = ReadU32LEFast(offRaw, 0) as I64
+					let last = ReadU32LEFast(offRaw, len * 4) as I64
+					if last > first {
+						if !IsValidUtf8(raw[first..last]) {
+							return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array contains invalid UTF-8 byte sequence"))
+						}
+						var i: I64 = 1
+						for i < len {
+							let off = ReadU32LEFast(offRaw, i * 4) as I64
+							if off > first && off < last && (raw[off] & 0xC0u8) == 0x80u8 {
+								return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array offset splits UTF-8 sequence"))
+							}
+							i += 1
+						}
+					}
+				}
+				.Some(bm) => {
+					var i: I64 = 0
+					for i < len {
+						if bm.IsValid(i) {
+							let start = ReadU32LEFast(offRaw, i * 4) as I64
+							let end = ReadU32LEFast(offRaw, (i + 1) * 4) as I64
+							if !IsValidUtf8(raw[start..end]) {
+								return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array contains invalid UTF-8 byte sequence"))
+							}
+						}
+						i += 1
+					}
+				}
 			}
-			let end = match offView.GetI32((i + 1) * 4) {
-				.Some(v) => v as I64
-				.None => return .Err(ArrowError.New(.InvalidOffset, "missing end offset"))
-			}
-			if ValidityIsValid(validity, len, i) && !IsValidUtf8(raw[start..end]) {
-				return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array contains invalid UTF-8 byte sequence"))
-			}
-			i += 1
 		}
 		.Ok(Utf8Array{
 			offsets: offView
 			data: data
 			len: len
-			validity: NormalizeValidity(validity)
+			validity: normVal
 		})
 	}
 

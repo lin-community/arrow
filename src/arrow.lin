@@ -32,6 +32,7 @@ pub import arrow.buffer {
 	BitCeilBytes
 	Buffer
 	BufferBuilder
+	BytesEqualSimd
 	CountSetBits
 	GetBit
 	IPC_ALIGNMENT
@@ -89,8 +90,11 @@ pub import arrow.ipc {
 	DecodeStream
 	DecodeStreamWithOptions
 	EncodeFile
+	EncodeFileInto
 	EncodeRecordBatch
+	EncodeRecordBatchInto
 	EncodeStream
+	EncodeStreamInto
 	IPC_CONTINUATION
 	IPC_MAGIC
 	IPC_VERSION_V5
@@ -110,6 +114,7 @@ pub import arrow.compute {
 	CountValid
 	Filter
 	FilterBatch
+	FilterIndicesInto
 	MaxFloat64
 	MaxInt64
 	MaxUtf8
@@ -123,6 +128,7 @@ pub import arrow.compute {
 	SortBatch
 	SortBatchByName
 	SortIndices
+	SortIndicesInto
 	SortOptions
 	SumFloat64
 	SumInt64

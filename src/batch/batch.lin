@@ -1,7 +1,7 @@
 //! Apache Arrow `RecordBatch`: schema-validated multi-column tabular batch
 //! supporting zero-copy slicing, column projection, and batch concatenation.
 
-import arrow.schema { ArrowError; ArrowErrorKind; Schema }
+import arrow.schema { ArrowError; Schema }
 import arrow.array { ArrowArray; ConcatArrays; EmptyArray }
 
 /// Schema-validated two-dimensional columnar batch of equal-length `ArrowArray` columns.

@@ -1,0 +1,432 @@
+//! Monomorphized, pure-safe stable merge sort (`SortIndicesInto` / `SortIndicesFast`)
+//! with O(n) null partitioning, order-preserving IEEE-754 sortable float keys, insertion-sort
+//! base runs (16), and ping-pong merge buffers (zero redundant full-array copy per pass).
+
+import arrow.schema { ArrowError }
+import arrow.buffer { NullBitmap; ReadU16LEFast; ReadU32LEFast; ReadU64LEFast }
+import arrow.array { ArrowArray; Int64Array; Int64Builder }
+
+const INSERTION_RUN: I64 = 16
+
+/// Maps IEEE-754 `F64` bit patterns to an order-preserving `U64` key matching `TotalCmpF64`:
+/// `-Inf < finite < (-0.0 == +0.0) < +Inf < NaN` (all NaNs map to `0xFFFFFFFFFFFFFFFFu64`).
+@Inline
+fun F64ToSortableKey(rawBits: U64) -> U64 {
+	let exp = rawBits & 0x7FF0000000000000u64
+	let frac = rawBits & 0x000FFFFFFFFFFFFFu64
+	if exp == 0x7FF0000000000000u64 && frac != 0u64 {
+		return 0xFFFFFFFFFFFFFFFFu64
+	}
+	let b = if rawBits == 0x8000000000000000u64 {
+		0u64
+	} else {
+		rawBits
+	}
+	if (b >> 63u64) != 0u64 {
+		~b
+	} else {
+		b ^ 0x8000000000000000u64
+	}
+}
+
+/// Maps IEEE-754 `F32` bit patterns to an order-preserving `U64` key matching `TotalCmpF32`.
+@Inline
+fun F32ToSortableKey(rawBits: U32) -> U64 {
+	let exp = rawBits & 0x7F800000u32
+	let frac = rawBits & 0x007FFFFFu32
+	if exp == 0x7F800000u32 && frac != 0u32 {
+		return 0xFFFFFFFFu64
+	}
+	let b = if rawBits == 0x80000000u32 {
+		0u32
+	} else {
+		rawBits
+	}
+	let k = if (b >> 31u32) != 0u32 {
+		~b
+	} else {
+		b ^ 0x80000000u32
+	}
+	k as U64
+}
+
+/// Stable ping-pong merge sort over `indices[0..m]` using pre-extracted `keys[row]` (`U64`, ascending or descending).
+fun SortU64KeysStable(indices: List[I64], keys: List[U64], descending: Bool) {
+	let m = indices.Len()
+	if m <= 1 {
+		return
+	}
+	// Phase 1: insertion sort small runs of size INSERTION_RUN.
+	var start: I64 = 0
+	for start < m {
+		let end = if start + INSERTION_RUN < m {
+			start + INSERTION_RUN
+		} else {
+			m
+		}
+		var i = start + 1
+		if descending {
+			for i < end {
+				let curIdx = indices[i]
+				let curKey = keys[curIdx]
+				var j = i - 1
+				for j >= start && keys[indices[j]] < curKey {
+					indices[j + 1] = indices[j]
+					j -= 1
+				}
+				indices[j + 1] = curIdx
+				i += 1
+			}
+		} else {
+			for i < end {
+				let curIdx = indices[i]
+				let curKey = keys[curIdx]
+				var j = i - 1
+				for j >= start && keys[indices[j]] > curKey {
+					indices[j + 1] = indices[j]
+					j -= 1
+				}
+				indices[j + 1] = curIdx
+				i += 1
+			}
+		}
+		start = end
+	}
+	if m <= INSERTION_RUN {
+		return
+	}
+
+	// Phase 2: ping-pong bottom-up stable merge sort (no full copy-back per pass).
+	let scratch = List[I64].WithCapacity(m)
+	var z: I64 = 0
+	for z < m {
+		scratch.Push(0)
+		z += 1
+	}
+	var src = indices
+	var dst = scratch
+	var inScratch = false
+	var width = INSERTION_RUN
+	for width < m {
+		var left: I64 = 0
+		for left < m {
+			let mid = if left + width < m { left + width } else { m }
+			let right = if left + width * 2 < m {
+				left + width * 2
+			} else {
+				m
+			}
+			var p = left
+			var q = mid
+			var out = left
+			if descending {
+				for p < mid && q < right {
+					if keys[src[p]] >= keys[src[q]] {
+						dst[out] = src[p]
+						p += 1
+					} else {
+						dst[out] = src[q]
+						q += 1
+					}
+					out += 1
+				}
+			} else {
+				for p < mid && q < right {
+					if keys[src[p]] <= keys[src[q]] {
+						dst[out] = src[p]
+						p += 1
+					} else {
+						dst[out] = src[q]
+						q += 1
+					}
+					out += 1
+				}
+			}
+			for p < mid {
+				dst[out] = src[p]
+				p += 1
+				out += 1
+			}
+			for q < right {
+				dst[out] = src[q]
+				q += 1
+				out += 1
+			}
+			left += width * 2
+		}
+		let tmp = src
+		src = dst
+		dst = tmp
+		inScratch = !inScratch
+		width = width * 2
+	}
+	if inScratch {
+		var k: I64 = 0
+		for k < m {
+			indices[k] = src[k]
+			k += 1
+		}
+	}
+}
+
+/// Maps signed `I64` to order-preserving `U64` by flipping the sign bit (`x ^ (1 << 63)`).
+@Inline
+fun I64ToSortableKey(v: I64) -> U64 {
+	(v as U64) ^ 0x8000000000000000u64
+}
+
+fun PartitionAndSortNumeric(n: I64, validity: ?NullBitmap, keys: List[U64], options: SortOptions, out: List[I64]) {
+	out.Clear()
+	out.Reserve(n)
+	match validity {
+		.None => {
+			var i: I64 = 0
+			for i < n {
+				out.Push(i)
+				i += 1
+			}
+			SortU64KeysStable(out, keys, options.descending)
+		}
+		.Some(bm) => {
+			let validCount = bm.ValidCount()
+			let nullCount = n - validCount
+			let validIdx = List[I64].WithCapacity(validCount)
+			let nullIdx = List[I64].WithCapacity(nullCount)
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					validIdx.Push(i)
+				} else {
+					nullIdx.Push(i)
+				}
+				i += 1
+			}
+			SortU64KeysStable(validIdx, keys, options.descending)
+			if options.nullsFirst {
+				out.AppendSlice(nullIdx.AsSlice())
+				out.AppendSlice(validIdx.AsSlice())
+			} else {
+				out.AppendSlice(validIdx.AsSlice())
+				out.AppendSlice(nullIdx.AsSlice())
+			}
+		}
+	}
+}
+
+/// Zero-allocation stable sort permutation into caller-owned `out` buffer (`List[I64]`).
+pub fun SortIndicesInto(array: ArrowArray, options: SortOptions, out: List[I64]) -> Unit ! ArrowError {
+	if !IsSortableType(array.DataType()) {
+		return .Err(ArrowError.New(.Unsupported, "SortIndices is not supported for this DataType"))
+	}
+	let n = array.Len()
+	out.Clear()
+	if n == 0 {
+		return .Ok(.())
+	}
+	match array {
+		.Float64(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(F64ToSortableKey(ReadU64LEFast(raw, i * 8)))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Float32(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(F32ToSortableKey(ReadU32LEFast(raw, i * 4)))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Int64(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(I64ToSortableKey(ReadU64LEFast(raw, i * 8) as I64))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Timestamp(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(I64ToSortableKey(ReadU64LEFast(raw, i * 8) as I64))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Int32(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(I64ToSortableKey(ReadU32LEFast(raw, i * 4) as I32 as I64))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Date32(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(I64ToSortableKey(ReadU32LEFast(raw, i * 4) as I32 as I64))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Int16(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(I64ToSortableKey(ReadU16LEFast(raw, i * 2) as I16 as I64))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.Int8(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(I64ToSortableKey(raw[i] as I8 as I64))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.UInt64(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(ReadU64LEFast(raw, i * 8))
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.UInt32(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(ReadU32LEFast(raw, i * 4) as U64)
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.UInt16(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(ReadU16LEFast(raw, i * 2) as U64)
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		.UInt8(a) => {
+			let raw = a.ValuesBuffer().AsSlice()
+			let keys = List[U64].WithCapacity(n)
+			var i: I64 = 0
+			for i < n {
+				keys.Push(raw[i] as U64)
+				i += 1
+			}
+			PartitionAndSortNumeric(n, a.Validity(), keys, options, out)
+			return .Ok(.())
+		}
+		_ => {}
+	}
+
+	// Generic stable fallback for Boolean, Utf8, Binary.
+	out.Reserve(n)
+	let scratch = List[I64].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(i)
+		scratch.Push(0)
+		i += 1
+	}
+	var src = out
+	var dst = scratch
+	var inScratch = false
+	var width: I64 = 1
+	for width < n {
+		var left: I64 = 0
+		for left < n {
+			let mid = if left + width < n { left + width } else { n }
+			let right = if left + width * 2 < n {
+				left + width * 2
+			} else {
+				n
+			}
+			var p = left
+			var q = mid
+			var pos = left
+			for p < mid && q < right {
+				if CompareAt(array, src[p], src[q], options) != .Greater {
+					dst[pos] = src[p]
+					p += 1
+				} else {
+					dst[pos] = src[q]
+					q += 1
+				}
+				pos += 1
+			}
+			for p < mid {
+				dst[pos] = src[p]
+				p += 1
+				pos += 1
+			}
+			for q < right {
+				dst[pos] = src[q]
+				q += 1
+				pos += 1
+			}
+			left += width * 2
+		}
+		let tmp = src
+		src = dst
+		dst = tmp
+		inScratch = !inScratch
+		width = width * 2
+	}
+	if inScratch {
+		var k: I64 = 0
+		for k < n {
+			out[k] = src[k]
+			k += 1
+		}
+	}
+	.Ok(.())
+}
+
+fun SortIndicesFast(array: ArrowArray, options: SortOptions) -> Int64Array ! ArrowError {
+	let n = array.Len()
+	let indices = List[I64].WithCapacity(n)
+	try SortIndicesInto(array, options, indices)
+	var b = Int64Builder.WithCapacity(n)
+	b.AppendSlice(indices.AsSlice())
+	.Ok(b.Finish())
+}

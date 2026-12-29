@@ -1,4 +1,6 @@
-//! Error types, safety limits, and strict UTF-8 validation for `arrow`.
+//! Error types, safety limits, and strict SIMD-accelerated UTF-8 validation for `arrow`.
+
+import core.simd
 
 /// Maximum allowed nesting depth for recursive `DataType` definitions (`List`/`Struct`).
 pub const MAX_SCHEMA_DEPTH: I64 = 32
@@ -134,10 +136,38 @@ pub fun HasRemaining(total: I64, off: I64, need: I64) -> Bool {
 }
 
 /// Strict RFC 3629 UTF-8 validation (rejects overlong sequences, UTF-16 surrogates, >U+10FFFF, truncation).
+/// Uses 16-byte `core.simd.U8x16` ASCII fast-path scanning (64 bytes/iter unrolled).
 pub fun IsValidUtf8(data: Slice[U8]) -> Bool {
 	let n = data.Len()
+	let hiMask = simd.U8x16.Splat(0x80u8)
+	let zero16 = simd.U8x16.Zero()
 	var i: I64 = 0
 	for i < n {
+		// 64-byte unrolled SIMD ASCII fast path
+		for n - i >= 64 {
+			let v0 = simd.U8x16.LoadSlice(data, i)
+			let v1 = simd.U8x16.LoadSlice(data, i + 16)
+			let v2 = simd.U8x16.LoadSlice(data, i + 32)
+			let v3 = simd.U8x16.LoadSlice(data, i + 48)
+			let anyHi = (v0 | v1 | v2 | v3) & hiMask
+			if anyHi.EqMask(zero16) == 0xFFFFu32 {
+				i += 64
+			} else {
+				break
+			}
+		}
+		// 16-byte SIMD ASCII fast path
+		for n - i >= 16 {
+			let v = simd.U8x16.LoadSlice(data, i)
+			if (v & hiMask).EqMask(zero16) == 0xFFFFu32 {
+				i += 16
+			} else {
+				break
+			}
+		}
+		if i >= n {
+			break
+		}
 		let b0 = data[i] as I64
 		if b0 < 0x80 {
 			i += 1

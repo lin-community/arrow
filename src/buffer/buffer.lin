@@ -2,7 +2,8 @@
 //! with O(1) zero-copy slicing and bit-offset views.
 
 import core.bits
-import arrow.schema { ArrowError; ArrowErrorKind }
+import core.simd
+import arrow.schema { ArrowError }
 
 /// Standard Apache Arrow buffer alignment (64 bytes, AVX-512 / cache-line friendly).
 pub const ARROW_ALIGNMENT: I64 = 64
@@ -10,6 +11,98 @@ pub const ARROW_ALIGNMENT: I64 = 64
 pub const IPC_ALIGNMENT: I64 = 8
 
 const I64_MAX: I64 = 9223372036854775807
+
+fun AppendZeroBytes(dst: List[U8], count: I64) {
+	if count <= 0 {
+		return
+	}
+	let zeros: Array[U8, 64] = Array.Zero()
+	let zSlice = zeros.AsSlice()
+	var rem = count
+	for rem >= 64 {
+		dst.AppendSlice(zSlice)
+		rem -= 64
+	}
+	if rem > 0 {
+		dst.AppendSlice(zSlice[0..rem])
+	}
+}
+
+fun AppendOnesBytes(dst: List[U8], count: I64) {
+	if count <= 0 {
+		return
+	}
+	let ones: Array[U8, 64] = [
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+	]
+	let oSlice = ones.AsSlice()
+	var rem = count
+	for rem >= 64 {
+		dst.AppendSlice(oSlice)
+		rem -= 64
+	}
+	if rem > 0 {
+		dst.AppendSlice(oSlice[0..rem])
+	}
+}
+
+/// Fast safe little-endian `U16` read assuming `off >= 0 && off + 2 <= s.Len()`.
+@Inline
+pub fun ReadU16LEFast(s: Slice[U8], off: I64) -> U16 {
+	(s[off] as U16) | ((s[off + 1] as U16) << 8u16)
+}
+
+/// Fast safe little-endian `U32` read assuming `off >= 0 && off + 4 <= s.Len()`.
+@Inline
+pub fun ReadU32LEFast(s: Slice[U8], off: I64) -> U32 {
+	_ = s[off + 3]
+	(s[off] as U32) | ((s[off + 1] as U32) << 8u32) | ((s[off + 2] as U32) << 16u32) | ((s[off + 3] as U32) << 24u32)
+}
+
+/// Fast safe little-endian `U64` read assuming `off >= 0 && off + 8 <= s.Len()`.
+@Inline
+pub fun ReadU64LEFast(s: Slice[U8], off: I64) -> U64 {
+	_ = s[off + 7]
+	(s[off] as U64) | ((s[off + 1] as U64) << 8u64) | ((s[off + 2] as U64) << 16u64) |
+		((s[off + 3] as U64) << 24u64) | ((s[off + 4] as U64) << 32u64) |
+		((s[off + 5] as U64) << 40u64) | ((s[off + 6] as U64) << 48u64) |
+		((s[off + 7] as U64) << 56u64)
+}
+
+/// Fast SIMD-accelerated byte slice equality (`U8x16` 16-byte chunks + 8-byte word tail).
+pub fun BytesEqualSimd(a: Slice[U8], b: Slice[U8]) -> Bool {
+	let n = a.Len()
+	if n != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for n - i >= 16 {
+		let va = simd.U8x16.LoadSlice(a, i)
+		let vb = simd.U8x16.LoadSlice(b, i)
+		if va.EqMask(vb) != 0xFFFFu32 {
+			return false
+		}
+		i += 16
+	}
+	if n - i >= 8 {
+		if ReadU64LEFast(a, i) != ReadU64LEFast(b, i) {
+			return false
+		}
+		i += 8
+	}
+	for i < n {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
 
 /// Rounds `size` up to the next multiple of `alignment` (power of two > 0).
 /// Returns `.Err(.Overflow)` if rounding would overflow `I64`, or `.Err(.InvalidArgument)` for invalid inputs.
@@ -65,11 +158,7 @@ def Buffer {
 		}
 		let padded = try AlignUp(len, ARROW_ALIGNMENT)
 		let backing = List[U8].WithCapacity(padded)
-		var i: I64 = 0
-		for i < padded {
-			backing.Push(0u8)
-			i += 1
-		}
+		AppendZeroBytes(backing, padded)
 		.Ok(Buffer{ backing: backing; offset: 0; len: len })
 	}
 
@@ -83,11 +172,7 @@ def Buffer {
 		let pad = if rem == 0 { 0 } else { ARROW_ALIGNMENT - rem }
 		let backing = List[U8].WithCapacity(n + pad)
 		backing.AppendSlice(src)
-		var i: I64 = 0
-		for i < pad {
-			backing.Push(0u8)
-			i += 1
-		}
+		AppendZeroBytes(backing, pad)
 		Buffer{ backing: backing; offset: 0; len: n }
 	}
 
@@ -203,19 +288,7 @@ def Buffer {
 	}
 
 	pub fun Equals(self, other: Buffer) -> Bool {
-		if self.len != other.len {
-			return false
-		}
-		let a = self.AsSlice()
-		let b = other.AsSlice()
-		var i: I64 = 0
-		for i < self.len {
-			if a[i] != b[i] {
-				return false
-			}
-			i += 1
-		}
-		true
+		BytesEqualSimd(self.AsSlice(), other.AsSlice())
 	}
 }
 
@@ -296,10 +369,19 @@ def BufferBuilder {
 	}
 
 	pub fun AppendZeros(self, count: I64) {
-		var i: I64 = 0
-		for i < count {
-			self.data.Push(0u8)
-			i += 1
+		AppendZeroBytes(self.data, count)
+	}
+
+	/// Zero-copy slice view of the bytes written so far (without finalizing or padding).
+	pub fun AsSlice(self) -> Slice[U8] {
+		self.data.AsSlice()
+	}
+
+	/// Appends all written bytes directly into `out` without allocating an intermediate `Buffer`.
+	pub fun FinishInto(self, out: List[U8]) {
+		let n = self.data.Len()
+		if n > 0 {
+			out.AppendSlice(self.data.AsSlice())
 		}
 	}
 
@@ -324,11 +406,7 @@ def BufferBuilder {
 		let pad = if rem == 0 { 0 } else { ARROW_ALIGNMENT - rem }
 		let backing = List[U8].WithCapacity(logicalLen + pad)
 		backing.AppendSlice(self.data.AsSlice())
-		var i: I64 = 0
-		for i < pad {
-			backing.Push(0u8)
-			i += 1
-		}
+		AppendZeroBytes(backing, pad)
 		Buffer{ backing: backing; offset: 0; len: logicalLen }
 	}
 }
@@ -360,10 +438,7 @@ pub fun CountSetBits(buf: Buffer, bitOffset: I64, len: I64) -> I64 {
 	// Bulk 64-bit word popcount on byte-aligned full 8-byte chunks.
 	for end - pos >= 64 {
 		let byteIdx = pos >> 3
-		match bits.ReadU64LE(raw, byteIdx) {
-			.Some(word) => valid += bits.CountOnes64(word)
-			.None => break
-		}
+		valid += bits.CountOnes64(ReadU64LEFast(raw, byteIdx))
 		pos += 64
 	}
 
@@ -436,11 +511,7 @@ def NullBitmap {
 		let n = if len < 0 { 0 } else { len }
 		let numBytes = BitCeilBytes(n)
 		let b = BufferBuilder.WithCapacity(numBytes)
-		var i: I64 = 0
-		for i < numBytes {
-			b.AppendU8(0xFFu8)
-			i += 1
-		}
+		AppendOnesBytes(b.data, numBytes)
 		NullBitmap{
 			buffer: b.Finish()
 			bitOffset: 0
@@ -533,19 +604,47 @@ def NullBitmap {
 			return out.Finish()
 		}
 		let out = BufferBuilder.WithCapacity(numBytes)
-		var byteIdx: I64 = 0
-		for byteIdx < numBytes {
-			var acc: U8 = 0u8
-			var bit: I64 = 0
-			for bit < 8 {
-				let idx = byteIdx * 8 + bit
-				if idx < self.len && self.IsValid(idx) {
-					acc = acc | (1u8 << (bit as U8))
+		let raw = self.buffer.AsSlice()
+		let rawLen = raw.Len()
+		let shift = (self.bitOffset & 7) as U64
+		let invShift = 64u64 - shift
+		let invShift8 = (8u64 - shift) as U8
+		let shift8 = shift as U8
+		var startByte = self.bitOffset >> 3
+		var outBytes: I64 = 0
+		// 64-bit word shift-stitching for unaligned bit offsets (8 bytes/iter).
+		for numBytes - outBytes >= 8 && rawLen - startByte >= 9 {
+			let lo = ReadU64LEFast(raw, startByte)
+			let hi = raw[startByte + 8] as U64
+			let word = (lo >> shift) | (hi << invShift)
+			out.AppendU64(word)
+			startByte += 8
+			outBytes += 8
+		}
+		for outBytes < numBytes {
+			let b0 = raw[startByte]
+			let b1 = if startByte + 1 < rawLen {
+				raw[startByte + 1]
+			} else {
+				0u8
+			}
+			var acc = (b0 >> shift8) | (b1 << invShift8)
+			if outBytes == numBytes - 1 {
+				let remBits = self.len & 7
+				if remBits != 0 {
+					let mask: U8 = ((1u32 << (remBits as U32)) - 1u32) as U8
+					acc = acc & mask
 				}
-				bit += 1
 			}
 			out.AppendU8(acc)
-			byteIdx += 1
+			startByte += 1
+			outBytes += 1
+		}
+		// Ensure trailing bits past `self.len` are masked off when bulk loop hit the exact last byte.
+		let remBits = self.len & 7
+		if remBits != 0 && numBytes > 0 {
+			let mask: U8 = ((1u32 << (remBits as U32)) - 1u32) as U8
+			out.data[numBytes - 1] = out.data[numBytes - 1] & mask
 		}
 		out.Finish()
 	}
@@ -554,6 +653,27 @@ def NullBitmap {
 	pub fun Equals(self, other: NullBitmap) -> Bool {
 		if self.len != other.len || self.nullCount != other.nullCount {
 			return false
+		}
+		if self.len == 0 {
+			return true
+		}
+		if (self.bitOffset & 7) == 0 && (other.bitOffset & 7) == 0 {
+			let fullBytes = self.len >> 3
+			let sOff = self.bitOffset >> 3
+			let oOff = other.bitOffset >> 3
+			let a = self.buffer.AsSlice()
+			let b = other.buffer.AsSlice()
+			if fullBytes > 0 && !BytesEqualSimd(a[sOff..sOff + fullBytes], b[oOff..oOff + fullBytes]) {
+				return false
+			}
+			let rem = self.len & 7
+			if rem != 0 {
+				let mask: U8 = ((1u32 << (rem as U32)) - 1u32) as U8
+				if (a[sOff + fullBytes] & mask) != (b[oOff + fullBytes] & mask) {
+					return false
+				}
+			}
+			return true
 		}
 		var i: I64 = 0
 		for i < self.len {
@@ -614,10 +734,28 @@ def NullBitmapBuilder {
 	}
 
 	pub fun AppendN(var self, count: I64, valid: Bool) {
-		var i: I64 = 0
-		for i < count {
+		if count <= 0 {
+			return
+		}
+		var rem = count
+		for rem > 0 && (self.len & 7) != 0 {
 			self.Append(valid)
-			i += 1
+			rem -= 1
+		}
+		let fullBytes = rem >> 3
+		if fullBytes > 0 {
+			if valid {
+				AppendOnesBytes(self.bytes, fullBytes)
+			} else {
+				AppendZeroBytes(self.bytes, fullBytes)
+				self.nullCount += fullBytes * 8
+			}
+			self.len += fullBytes * 8
+			rem -= fullBytes * 8
+		}
+		for rem > 0 {
+			self.Append(valid)
+			rem -= 1
 		}
 	}
 

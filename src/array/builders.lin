@@ -1,6 +1,6 @@
 //! Typed Apache Arrow array builders and array concatenation helpers.
 
-import arrow.schema { ArrowError; ArrowErrorKind; DataType; Field; IsValidUtf8; TimeUnit }
+import arrow.schema { ArrowError; DataType; Field; IsValidUtf8; TimeUnit }
 import arrow.buffer { BitCeilBytes; Buffer; BufferBuilder; NullBitmap; NullBitmapBuilder }
 
 const I32_MAX_I64: I64 = 2147483647

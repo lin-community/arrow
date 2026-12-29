@@ -5,42 +5,28 @@
 //! - Null-aware aggregations (`CountValid`, `CountNull`, `SumInt64`, `SumUInt64`, `SumFloat64`, `MinInt64`, `MaxInt64`, `MinFloat64`, `MaxFloat64`, `Mean`, `MinUtf8`, `MaxUtf8`)
 //! - Stable `SortIndices` / `SortArray` / `SortBatch` / `SortBatchByName`
 
-import arrow.schema { ArrowError; ArrowErrorKind; DataType }
+import arrow.schema { ArrowError; DataType }
 import arrow.buffer { NullBitmapBuilder }
 import arrow.array {
 	ArrowArray
-	BinaryArray
 	BinaryBuilder
 	BoolArray
 	BoolBuilder
 	Date32Array
-	Date32Builder
 	Float32Array
-	Float32Builder
 	Float64Array
-	Float64Builder
 	Int16Array
-	Int16Builder
 	Int32Array
-	Int32Builder
 	Int64Array
-	Int64Builder
 	Int8Array
-	Int8Builder
-	ListArray
 	ListBuilder
 	NullArray
 	StructArray
 	TimestampArray
-	TimestampBuilder
 	UInt16Array
-	UInt16Builder
 	UInt32Array
-	UInt32Builder
 	UInt64Array
-	UInt64Builder
 	UInt8Array
-	UInt8Builder
 	Utf8Array
 	Utf8Builder
 }
@@ -146,136 +132,52 @@ pub fun Filter(array: ArrowArray, mask: BoolArray) -> ArrowArray ! ArrowError {
 			.Ok(.Boolean(b.Finish()))
 		}
 		.Int8(a) => {
-			var b = Int8Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Int8(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 1, mask)
+			.Ok(.Int8(try Int8Array.New(res.0, res.2, res.1)))
 		}
 		.Int16(a) => {
-			var b = Int16Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Int16(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 2, mask)
+			.Ok(.Int16(try Int16Array.New(res.0, res.2, res.1)))
 		}
 		.Int32(a) => {
-			var b = Int32Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Int32(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 4, mask)
+			.Ok(.Int32(try Int32Array.New(res.0, res.2, res.1)))
 		}
 		.Int64(a) => {
-			var b = Int64Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Int64(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 8, mask)
+			.Ok(.Int64(try Int64Array.New(res.0, res.2, res.1)))
 		}
 		.UInt8(a) => {
-			var b = UInt8Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.UInt8(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 1, mask)
+			.Ok(.UInt8(try UInt8Array.New(res.0, res.2, res.1)))
 		}
 		.UInt16(a) => {
-			var b = UInt16Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.UInt16(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 2, mask)
+			.Ok(.UInt16(try UInt16Array.New(res.0, res.2, res.1)))
 		}
 		.UInt32(a) => {
-			var b = UInt32Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.UInt32(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 4, mask)
+			.Ok(.UInt32(try UInt32Array.New(res.0, res.2, res.1)))
 		}
 		.UInt64(a) => {
-			var b = UInt64Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.UInt64(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 8, mask)
+			.Ok(.UInt64(try UInt64Array.New(res.0, res.2, res.1)))
 		}
 		.Float32(a) => {
-			var b = Float32Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Float32(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 4, mask)
+			.Ok(.Float32(try Float32Array.New(res.0, res.2, res.1)))
 		}
 		.Float64(a) => {
-			var b = Float64Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Float64(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 8, mask)
+			.Ok(.Float64(try Float64Array.New(res.0, res.2, res.1)))
 		}
 		.Date32(a) => {
-			var b = Date32Builder.New()
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Date32(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 4, mask)
+			.Ok(.Date32(try Date32Array.New(res.0, res.2, res.1)))
 		}
 		.Timestamp(a) => {
-			var b = TimestampBuilder.New(a.Unit(), a.Timezone())
-			var i: I64 = 0
-			for i < n {
-				if MaskKeep(mask, i) {
-					b.AppendOption(a.Value(i))
-				}
-				i += 1
-			}
-			.Ok(.Timestamp(b.Finish()))
+			let res = FilterFixedWidthFast(a.ValuesBuffer(), a.Validity(), 8, mask)
+			.Ok(.Timestamp(try TimestampArray.New(a.Unit(), a.Timezone(), res.0, res.2, res.1)))
 		}
 		.Utf8(a) => {
 			var b = Utf8Builder.New()
@@ -406,184 +308,52 @@ pub fun Take(array: ArrowArray, indices: Int64Array) -> ArrowArray ! ArrowError 
 			.Ok(.Boolean(b.Finish()))
 		}
 		.Int8(a) => {
-			var b = Int8Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Int8(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 1, indices)
+			.Ok(.Int8(try Int8Array.New(res.0, m, res.1)))
 		}
 		.Int16(a) => {
-			var b = Int16Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Int16(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 2, indices)
+			.Ok(.Int16(try Int16Array.New(res.0, m, res.1)))
 		}
 		.Int32(a) => {
-			var b = Int32Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Int32(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 4, indices)
+			.Ok(.Int32(try Int32Array.New(res.0, m, res.1)))
 		}
 		.Int64(a) => {
-			var b = Int64Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Int64(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 8, indices)
+			.Ok(.Int64(try Int64Array.New(res.0, m, res.1)))
 		}
 		.UInt8(a) => {
-			var b = UInt8Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.UInt8(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 1, indices)
+			.Ok(.UInt8(try UInt8Array.New(res.0, m, res.1)))
 		}
 		.UInt16(a) => {
-			var b = UInt16Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.UInt16(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 2, indices)
+			.Ok(.UInt16(try UInt16Array.New(res.0, m, res.1)))
 		}
 		.UInt32(a) => {
-			var b = UInt32Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.UInt32(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 4, indices)
+			.Ok(.UInt32(try UInt32Array.New(res.0, m, res.1)))
 		}
 		.UInt64(a) => {
-			var b = UInt64Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.UInt64(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 8, indices)
+			.Ok(.UInt64(try UInt64Array.New(res.0, m, res.1)))
 		}
 		.Float32(a) => {
-			var b = Float32Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Float32(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 4, indices)
+			.Ok(.Float32(try Float32Array.New(res.0, m, res.1)))
 		}
 		.Float64(a) => {
-			var b = Float64Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Float64(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 8, indices)
+			.Ok(.Float64(try Float64Array.New(res.0, m, res.1)))
 		}
 		.Date32(a) => {
-			var b = Date32Builder.WithCapacity(m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Date32(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 4, indices)
+			.Ok(.Date32(try Date32Array.New(res.0, m, res.1)))
 		}
 		.Timestamp(a) => {
-			var b = TimestampBuilder.WithCapacity(a.Unit(), a.Timezone(), m)
-			var i: I64 = 0
-			for i < m {
-				match indices.Value(i) {
-					.None => b.AppendNull()
-					.Some(idx) => {
-						try CheckTakeIndex(idx, n)
-						b.AppendOption(a.Value(idx))
-					}
-				}
-				i += 1
-			}
-			.Ok(.Timestamp(b.Finish()))
+			let res = try TakeFixedWidthFast(a.ValuesBuffer(), a.Validity(), n, 8, indices)
+			.Ok(.Timestamp(try TimestampArray.New(a.Unit(), a.Timezone(), res.0, m, res.1)))
 		}
 		.Utf8(a) => {
 			var b = Utf8Builder.WithCapacity(m, 64)
@@ -998,31 +768,11 @@ pub fun Compare(left: ArrowArray, right: ArrowArray, op: CompareOp) -> BoolArray
 }
 
 pub fun CompareInt64Scalar(array: Int64Array, op: CompareOp, scalar: I64) -> BoolArray {
-	let n = array.Len()
-	var out = BoolBuilder.WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		match array.Value(i) {
-			.None => out.AppendNull()
-			.Some(v) => out.Append(EvalOrd(v.Cmp(scalar), op))
-		}
-		i += 1
-	}
-	out.Finish()
+	CompareI64ScalarFast(array, op, scalar)
 }
 
 pub fun CompareFloat64Scalar(array: Float64Array, op: CompareOp, scalar: F64) -> BoolArray {
-	let n = array.Len()
-	var out = BoolBuilder.WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		match array.Value(i) {
-			.None => out.AppendNull()
-			.Some(v) => out.Append(CompareF64Op(v, scalar, op))
-		}
-		i += 1
-	}
-	out.Finish()
+	CompareF64ScalarFast(array, op, scalar)
 }
 
 pub fun CompareUtf8Scalar(array: Utf8Array, op: CompareOp, scalar: String) -> BoolArray {
@@ -1063,33 +813,7 @@ pub fun And(left: BoolArray, right: BoolArray) -> BoolArray ! ArrowError {
 	if left.Len() != right.Len() {
 		return .Err(ArrowError.New(.InvalidArgument, "And input arrays must have equal length"))
 	}
-	let n = left.Len()
-	var out = BoolBuilder.WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		let a = left.Value(i)
-		let b = right.Value(i)
-		match a {
-			.Some(va) => if !va {
-				out.Append(false)
-			} else {
-				match b {
-					.Some(vb) => out.Append(vb)
-					.None => out.AppendNull()
-				}
-			}
-			.None => match b {
-				.Some(vb) => if !vb {
-					out.Append(false)
-				} else {
-					out.AppendNull()
-				}
-				.None => out.AppendNull()
-			}
-		}
-		i += 1
-	}
-	.Ok(out.Finish())
+	KleeneBinOpFast(left, right, false)
 }
 
 /// Kleene logical OR (`true OR null => true`, `false OR null => null`).
@@ -1097,48 +821,12 @@ pub fun Or(left: BoolArray, right: BoolArray) -> BoolArray ! ArrowError {
 	if left.Len() != right.Len() {
 		return .Err(ArrowError.New(.InvalidArgument, "Or input arrays must have equal length"))
 	}
-	let n = left.Len()
-	var out = BoolBuilder.WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		let a = left.Value(i)
-		let b = right.Value(i)
-		match a {
-			.Some(va) => if va {
-				out.Append(true)
-			} else {
-				match b {
-					.Some(vb) => out.Append(vb)
-					.None => out.AppendNull()
-				}
-			}
-			.None => match b {
-				.Some(vb) => if vb {
-					out.Append(true)
-				} else {
-					out.AppendNull()
-				}
-				.None => out.AppendNull()
-			}
-		}
-		i += 1
-	}
-	.Ok(out.Finish())
+	KleeneBinOpFast(left, right, true)
 }
 
 /// Null-preserving logical NOT.
 pub fun Not(array: BoolArray) -> BoolArray {
-	let n = array.Len()
-	var out = BoolBuilder.WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		match array.Value(i) {
-			.Some(v) => out.Append(!v)
-			.None => out.AppendNull()
-		}
-		i += 1
-	}
-	out.Finish()
+	NotFast(array)
 }
 
 // ============================================================================
@@ -1206,32 +894,8 @@ pub fun SumInt64(array: ArrowArray) -> ?I64 ! ArrowError {
 				i += 1
 			}
 		}
-		.Int32(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(v) => {
-						sum = try CheckedAddI64(sum, v as I64)
-						count += 1
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
-		.Int64(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(v) => {
-						sum = try CheckedAddI64(sum, v)
-						count += 1
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
+		.Int32(a) => return SumI32AsI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n)
+		.Int64(a) => return SumI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n)
 		_ => return .Err(ArrowError.New(.TypeMismatch, "SumInt64 requires signed integer array"))
 	}
 	if count == 0 {
@@ -1315,32 +979,8 @@ pub fun SumFloat64(array: ArrowArray) -> ?F64 ! ArrowError {
 	var sum: F64 = 0.0
 	var count: I64 = 0
 	match array {
-		.Float32(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(v) => {
-						sum += v as F64
-						count += 1
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
-		.Float64(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(v) => {
-						sum += v
-						count += 1
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
+		.Float32(a) => return .Ok(SumF32AsF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n))
+		.Float64(a) => return .Ok(SumF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n))
 		.Int8(a) => {
 			var i: I64 = 0
 			for i < n {
@@ -1508,21 +1148,7 @@ pub fun MinInt64(array: ArrowArray) -> ?I64 ! ArrowError {
 				i += 1
 			}
 		}
-		.Int64(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(x) => {
-						if !hasVal || x < best {
-							best = x
-							hasVal = true
-						}
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
+		.Int64(a) => return .Ok(MinMaxI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, false))
 		.Date32(a) => {
 			var i: I64 = 0
 			for i < n {
@@ -1617,21 +1243,7 @@ pub fun MaxInt64(array: ArrowArray) -> ?I64 ! ArrowError {
 				i += 1
 			}
 		}
-		.Int64(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(x) => {
-						if !hasVal || x > best {
-							best = x
-							hasVal = true
-						}
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
+		.Int64(a) => return .Ok(MinMaxI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, true))
 		.Date32(a) => {
 			var i: I64 = 0
 			for i < n {
@@ -1697,23 +1309,7 @@ pub fun MinFloat64(array: ArrowArray) -> ?F64 ! ArrowError {
 				i += 1
 			}
 		}
-		.Float64(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(x) => {
-						if x != x {
-							sawNaN = true
-						} else if !hasFinite || x < best {
-							best = x
-							hasFinite = true
-						}
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
+		.Float64(a) => return .Ok(MinMaxF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, false))
 		_ => return .Err(ArrowError.New(.TypeMismatch, "MinFloat64 requires Float32 or Float64 array"))
 	}
 	if hasFinite {
@@ -1750,23 +1346,7 @@ pub fun MaxFloat64(array: ArrowArray) -> ?F64 ! ArrowError {
 				i += 1
 			}
 		}
-		.Float64(a) => {
-			var i: I64 = 0
-			for i < n {
-				match a.Value(i) {
-					.Some(x) => {
-						if x != x {
-							sawNaN = true
-						} else if !hasFinite || x > best {
-							best = x
-							hasFinite = true
-						}
-					}
-					.None => {}
-				}
-				i += 1
-			}
-		}
+		.Float64(a) => return .Ok(MinMaxF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, true))
 		_ => return .Err(ArrowError.New(.TypeMismatch, "MaxFloat64 requires Float32 or Float64 array"))
 	}
 	if hasFinite {
@@ -2086,67 +1666,7 @@ fun IsSortableType(dt: DataType) -> Bool {
 
 /// Computes stable sort permutation indices (`Int64Array`) ordering `array` according to `options`.
 pub fun SortIndices(array: ArrowArray, options: SortOptions) -> Int64Array ! ArrowError {
-	if !IsSortableType(array.DataType()) {
-		return .Err(ArrowError.New(.Unsupported, "SortIndices is not supported for this DataType"))
-	}
-	let n = array.Len()
-	var indices = List[I64].WithCapacity(n)
-	var scratch = List[I64].WithCapacity(n)
-	var i: I64 = 0
-	for i < n {
-		indices.Push(i)
-		scratch.Push(0)
-		i += 1
-	}
-
-	// Bottom-up stable merge sort (O(n log n), iterative, zero recursion).
-	var width: I64 = 1
-	for width < n {
-		var left: I64 = 0
-		for left < n {
-			let mid = if left + width < n { left + width } else { n }
-			let right = if left + width * 2 < n {
-				left + width * 2
-			} else {
-				n
-			}
-			var p = left
-			var q = mid
-			var out = left
-			for p < mid && q < right {
-				// <= preserves stability!
-				if CompareAt(array, indices[p], indices[q], options) != .Greater {
-					scratch[out] = indices[p]
-					p += 1
-				} else {
-					scratch[out] = indices[q]
-					q += 1
-				}
-				out += 1
-			}
-			for p < mid {
-				scratch[out] = indices[p]
-				p += 1
-				out += 1
-			}
-			for q < right {
-				scratch[out] = indices[q]
-				q += 1
-				out += 1
-			}
-			left += width * 2
-		}
-		var k: I64 = 0
-		for k < n {
-			indices[k] = scratch[k]
-			k += 1
-		}
-		width *= 2
-	}
-
-	var b = Int64Builder.WithCapacity(n)
-	b.AppendSlice(indices.AsSlice())
-	.Ok(b.Finish())
+	SortIndicesFast(array, options)
 }
 
 /// Returns a sorted copy of `array` using `SortIndices` + `Take`.

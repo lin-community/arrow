@@ -1,0 +1,374 @@
+//! Differential, edge-case, zero-alloc `*Into`, and concurrency (`--race`) tests for
+//! SIMD UTF-8 validation, 64-bit Kleene boolean ops, vectorized compute kernels, and IPC `*Into`.
+
+import std.testing
+import arrow {
+	And
+	ArrowArray
+	BoolBuilder
+	Buffer
+	BufferBuilder
+	BytesEqualSimd
+	CompareFloat64Scalar
+	CompareInt64Scalar
+	DecodeFile
+	DecodeStream
+	EncodeFile
+	EncodeFileInto
+	EncodeRecordBatch
+	EncodeRecordBatchInto
+	EncodeStream
+	EncodeStreamInto
+	Field
+	Filter
+	FilterIndicesInto
+	Float64Builder
+	Int32Builder
+	Int64Builder
+	IsValidUtf8
+	MaxFloat64
+	MaxInt64
+	MinFloat64
+	MinInt64
+	Not
+	NullBitmap
+	Or
+	RecordBatch
+	Schema
+	SortIndices
+	SortIndicesInto
+	SortOptions
+	SumFloat64
+	SumInt64
+	Take
+	Utf8Array
+	Utf8Builder
+}
+
+@Test
+fun TestSimdUtf8AndSplitCodepointRejection(t: ^testing.Test) {
+	// Edge lengths around 16B and 64B SIMD loop boundaries
+	let lens: List[I64] = [0, 1, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129]
+	for n in lens {
+		let buf = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			buf.Push((65 + i % 26) as U8)
+			i += 1
+		}
+		t.Assert(IsValidUtf8(buf.AsSlice()))
+		if n > 0 {
+			// Inject lone continuation byte at start, middle, and end
+			buf[n - 1] = 0x80u8
+			t.Assert(!IsValidUtf8(buf.AsSlice()))
+			buf[n - 1] = 65u8
+			buf[0] = 0xFFu8
+			t.Assert(!IsValidUtf8(buf.AsSlice()))
+		}
+	}
+
+	// Valid multi-byte UTF-8 across 64B boundary, but offset splits 2-byte char "é" (0xC3 0xA9)
+	let raw = Buffer.FromBytes(b"hello\xC3\xA9world")
+	let badOff = BufferBuilder.New()
+	badOff.AppendI32(0i32)
+	badOff.AppendI32(6i32) // splits 0xC3 | 0xA9!
+	badOff.AppendI32(12i32)
+	let res = Utf8Array.New(badOff.Finish(), raw, 2, .None)
+	match res {
+		.Ok(_) => t.Fail("expected Utf8Array.New to reject offset splitting multi-byte UTF-8")
+		.Err(e) => t.Equal(e.kind, .InvalidUtf8)
+	}
+
+	// Valid boundary right before 0xC3 succeeds
+	let goodOff = BufferBuilder.New()
+	goodOff.AppendI32(0i32)
+	goodOff.AppendI32(5i32)
+	goodOff.AppendI32(12i32)
+	let okArr = t.AssertOk(Utf8Array.New(goodOff.Finish(), raw, 2, .None))
+	t.Equal(okArr.Value(0), .Some("hello"))
+	t.Equal(okArr.Value(1), .Some("éworld"))
+}
+
+@Test
+fun TestBufferBytesEqualSimdAndNullBitmapUnaligned(t: ^testing.Test) {
+	let a = Buffer.FromBytes(b"0123456789abcdef0123456789abcdefXYZ")
+	let b = Buffer.FromBytes(b"0123456789abcdef0123456789abcdefXYZ")
+	let c = Buffer.FromBytes(b"0123456789abcdef0123456789abcdefXYz")
+	t.Assert(BytesEqualSimd(a.AsSlice(), b.AsSlice()))
+	t.Assert(!BytesEqualSimd(a.AsSlice(), c.AsSlice()))
+
+	// Unaligned NullBitmap.PackAligned across 64-bit word shift boundaries (135 bits sliced at offset 3)
+	let bb = BufferBuilder.New()
+	var i: I64 = 0
+	for i < 20 {
+		bb.AppendU8((i * 37 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	let bm = t.AssertOk(NullBitmap.New(bb.Finish(), 0, 140))
+	let sliced = t.AssertOk(bm.Slice(3, 130))
+	let packed = sliced.PackAligned()
+	let repacked = t.AssertOk(NullBitmap.New(packed, 0, 130))
+	t.Assert(sliced.Equals(repacked))
+	var bit: I64 = 0
+	for bit < 130 {
+		t.Equal(sliced.IsValid(bit), repacked.IsValid(bit))
+		bit += 1
+	}
+}
+
+@Test
+fun TestKleeneAndOrNotWordBoundariesAndSliced(t: ^testing.Test) {
+	let lens: List[I64] = [0, 1, 7, 8, 9, 63, 64, 65, 131]
+	for n in lens {
+		var lb = BoolBuilder.WithCapacity(n)
+		var rb = BoolBuilder.WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			let ma = i % 3
+			let mb = i / 3 % 3
+			if ma == 0 {
+				lb.Append(false)
+			} else if ma == 1 {
+				lb.Append(true)
+			} else {
+				lb.AppendNull()
+			}
+			if mb == 0 {
+				rb.Append(false)
+			} else if mb == 1 {
+				rb.Append(true)
+			} else {
+				rb.AppendNull()
+			}
+			i += 1
+		}
+		let la = lb.Finish()
+		let ra = rb.Finish()
+		let andRes = t.AssertOk(And(la, ra))
+		let orRes = t.AssertOk(Or(la, ra))
+		let notRes = Not(la)
+		i = 0
+		for i < n {
+			let va = la.Value(i)
+			let vb = ra.Value(i)
+			let expAnd: ?Bool = match va {
+				.Some(false) => .Some(false)
+				.Some(true) => vb
+				.None => match vb {
+					.Some(false) => .Some(false)
+					_ => .None
+				}
+			}
+			let expOr: ?Bool = match va {
+				.Some(true) => .Some(true)
+				.Some(false) => vb
+				.None => match vb {
+					.Some(true) => .Some(true)
+					_ => .None
+				}
+			}
+			let expNot: ?Bool = match va {
+				.Some(x) => .Some(!x)
+				.None => .None
+			}
+			t.Equal(andRes.Value(i), expAnd)
+			t.Equal(orRes.Value(i), expOr)
+			t.Equal(notRes.Value(i), expNot)
+			i += 1
+		}
+		// Also verify sliced non-byte-aligned BoolArrays
+		if n > 10 {
+			let ls = t.AssertOk(la.Slice(3, n - 5))
+			let rs = t.AssertOk(ra.Slice(3, n - 5))
+			let sAnd = t.AssertOk(And(ls, rs))
+			let refSlice = t.AssertOk(andRes.Slice(3, n - 5))
+			t.Assert(sAnd.Equals(refSlice))
+		}
+	}
+}
+
+@Test
+fun TestFastAggregationsSortFilterIntoAndIpcInto(t: ^testing.Test) {
+	// Include -Inf, -0.0, +0.0, +Inf, NaN, and nulls across word boundaries
+	let n: I64 = 137
+	var fb = Float64Builder.WithCapacity(n)
+	var ib = Int64Builder.WithCapacity(n)
+	var i32b = Int32Builder.WithCapacity(n)
+	var expectedSumF: F64 = 0.0
+	var expectedSumI: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		if i % 11 == 0 {
+			fb.AppendNull()
+			ib.AppendNull()
+			i32b.AppendNull()
+		} else {
+			let fv = (i % 23) as F64 - 10.5
+			let iv = i * 17 - 500
+			fb.Append(fv)
+			ib.Append(iv)
+			i32b.Append(iv as I32)
+			expectedSumF += fv
+			expectedSumI += iv
+		}
+		i += 1
+	}
+	let fa = fb.Finish()
+	let ia = ib.Finish()
+	let i32a = i32b.Finish()
+
+	let gotSumF = t.AssertOk(SumFloat64(.Float64(fa)))
+	match gotSumF {
+		.Some(v) => t.Assert(v - expectedSumF < 1e-9 && expectedSumF - v < 1e-9)
+		.None => t.Fail("expected Some sum")
+	}
+	t.Equal(t.AssertOk(SumInt64(.Int64(ia))), .Some(expectedSumI))
+	t.Equal(t.AssertOk(SumInt64(.Int32(i32a))), .Some(expectedSumI))
+	t.Equal(t.AssertOk(MinFloat64(.Float64(fa))), .Some(-10.5))
+	t.Equal(t.AssertOk(MaxFloat64(.Float64(fa))), .Some(11.5))
+	t.Equal(t.AssertOk(MinInt64(.Int64(ia))), .Some(17 - 500))
+	t.Equal(t.AssertOk(MaxInt64(.Int64(ia))), .Some(136 * 17 - 500))
+
+	// FilterIndicesInto parity with Filter
+	let mask = CompareFloat64Scalar(fa, .Ge, 0.0)
+	let keptIdx = List[I64].New()
+	FilterIndicesInto(mask, keptIdx)
+	let filtered = t.AssertOk(Filter(.Float64(fa), mask))
+	t.Equal(filtered.Len(), keptIdx.Len())
+	// Reusing keptIdx clears previous contents
+	let mask2 = CompareInt64Scalar(ia, .Lt, 0)
+	FilterIndicesInto(mask2, keptIdx)
+	let filtered2 = t.AssertOk(Filter(.Int64(ia), mask2))
+	t.Equal(filtered2.Len(), keptIdx.Len())
+
+	// SortIndicesInto stability & total order parity with SortIndices (including NaN, -0.0, +/-Inf)
+	let nanVal = F64.FromBits(0x7FF8000000000000u64)
+	let negInf = F64.FromBits(0xFFF0000000000000u64)
+	let posInf = F64.FromBits(0x7FF0000000000000u64)
+	let negZero = F64.FromBits(0x8000000000000000u64)
+	var sfb = Float64Builder.New()
+	sfb.Append(nanVal)
+	sfb.Append(1.0)
+	sfb.AppendNull()
+	sfb.Append(negZero)
+	sfb.Append(0.0)
+	sfb.Append(negInf)
+	sfb.Append(posInf)
+	sfb.Append(-2.5)
+	let specialArr = ArrowArray.Float64(sfb.Finish())
+	let sortedIdx = t.AssertOk(SortIndices(specialArr, SortOptions.Default()))
+	let intoIdx = List[I64].New()
+	t.AssertOk(SortIndicesInto(specialArr, SortOptions.Default(), intoIdx))
+	t.Equal(intoIdx.Len(), sortedIdx.Len())
+	var k: I64 = 0
+	for k < intoIdx.Len() {
+		t.Equal(sortedIdx.Value(k), .Some(intoIdx[k]))
+		k += 1
+	}
+	// Expected ascending nullsLast order: -Inf(5), -2.5(7), -0.0(3), +0.0(4), 1.0(1), +Inf(6), NaN(0), null(2)
+	t.Equal(intoIdx[0], 5)
+	t.Equal(intoIdx[1], 7)
+	t.Equal(intoIdx[2], 3)
+	t.Equal(intoIdx[3], 4)
+	t.Equal(intoIdx[4], 1)
+	t.Equal(intoIdx[5], 6)
+	t.Equal(intoIdx[6], 0)
+	t.Equal(intoIdx[7], 2)
+
+	// Take parity using sortedIdx
+	let taken = t.AssertOk(Take(specialArr, sortedIdx))
+	t.Equal(taken.Len(), 8)
+	t.Assert(taken.IsNull(7))
+
+	// EncodeStreamInto / EncodeFileInto / EncodeRecordBatchInto byte-for-byte identity & reuse
+	let schema = t.AssertOk(Schema.New([Field.New("f", .Float64, true), Field.New("i", .Int64, true), Field.New("s", .Utf8, false)]))
+	var ub = Utf8Builder.WithCapacity(n, n * 4)
+	i = 0
+	for i < n {
+		t.AssertOk(ub.Append("val"))
+		i += 1
+	}
+	let batch = t.AssertOk(RecordBatch.New(schema, [.Float64(fa), .Int64(ia), .Utf8(ub.Finish())]))
+	let batches = [batch]
+
+	let refStream = t.AssertOk(EncodeStream(schema, batches.AsSlice()))
+	let refFile = t.AssertOk(EncodeFile(schema, batches.AsSlice()))
+	let refBatch = t.AssertOk(EncodeRecordBatch(batch))
+
+	let wireBuf = List[U8].New()
+	t.AssertOk(EncodeStreamInto(schema, batches.AsSlice(), wireBuf))
+	t.Assert(BytesEqualSimd(wireBuf.AsSlice(), refStream.AsSlice()))
+	let decStream = t.AssertOk(DecodeStream(wireBuf.AsSlice()))
+	t.Equal(decStream.batches[0].NumRows(), n)
+
+	t.AssertOk(EncodeFileInto(schema, batches.AsSlice(), wireBuf))
+	t.Assert(BytesEqualSimd(wireBuf.AsSlice(), refFile.AsSlice()))
+	let decFile = t.AssertOk(DecodeFile(wireBuf.AsSlice()))
+	t.Equal(decFile.batches[0].NumRows(), n)
+
+	t.AssertOk(EncodeRecordBatchInto(batch, wireBuf))
+	t.Assert(BytesEqualSimd(wireBuf.AsSlice(), refBatch.AsSlice()))
+}
+
+@When(BuildTarget.HAS_THREADS) {
+	@Test
+	fun TestConcurrentComputeAndIpcIntoRaceSafety(t: ^testing.Test) {
+		let n: I64 = 2000
+		var fb = Float64Builder.WithCapacity(n)
+		var ib = Int64Builder.WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			fb.Append(i as F64 * 0.25 - 100.0)
+			ib.Append(i - 1000)
+			i += 1
+		}
+		let fa = fb.Finish()
+		let ia = ib.Finish()
+		let schema = t.AssertOk(Schema.New([Field.New("f", .Float64, false), Field.New("i", .Int64, false)]))
+		let batch = t.AssertOk(RecordBatch.New(schema, [.Float64(fa), .Int64(ia)]))
+		let bBox = box batch
+		let fBox = box fa
+
+		let tasks: List[Task[I64]] = []
+		var w: I64 = 0
+		for w < 4 {
+			let th = spawn {
+				let scratchIdx = List[I64].New()
+				let scratchWire = List[U8].New()
+				var ok: I64 = 0
+				var iter: I64 = 0
+				for iter < 15 {
+					let arr = ArrowArray.Float64(*fBox)
+					match SumFloat64(arr) {
+						.Ok(.Some(_)) => ok += 1
+						_ => {}
+					}
+					let mask = CompareFloat64Scalar(*fBox, .Gt, 0.0)
+					FilterIndicesInto(mask, scratchIdx)
+					if scratchIdx.Len() > 0 {
+						ok += 1
+					}
+					match SortIndicesInto(arr, SortOptions.Descending(), scratchIdx) {
+						.Ok(_) => if scratchIdx.Len() == n {
+							ok += 1
+						}
+						.Err(_) => {}
+					}
+					match EncodeRecordBatchInto(*bBox, scratchWire) {
+						.Ok(_) => if scratchWire.Len() > 0 {
+							ok += 1
+						}
+						.Err(_) => {}
+					}
+					iter += 1
+				}
+				ok
+			}
+			tasks.Push(th)
+			w += 1
+		}
+		for th in tasks {
+			t.Equal(th.Join(), 60)
+		}
+	}
+}

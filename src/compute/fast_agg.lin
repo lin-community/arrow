@@ -1,0 +1,491 @@
+//! Pure-safe vectorized columnar aggregation kernels (`SumFloat64`, `MinFloat64`, `MaxFloat64`,
+//! `SumInt64`, `SumUInt64`, `MinInt64`, `MaxInt64`) using `core.simd.F64x2` accumulators and
+//! byte-level validity bitmap skipping (`0x00` skip-8, `0xFF` branchless-8, `TrailingZeros64`).
+
+import core.bits
+import core.simd
+import arrow.schema { ArrowError }
+import arrow.buffer { NullBitmap; ReadU16LEFast; ReadU32LEFast; ReadU64LEFast }
+
+@Inline
+fun LoadF64(raw: Slice[U8], idx: I64) -> F64 {
+	F64.FromBits(ReadU64LEFast(raw, idx * 8))
+}
+
+@Inline
+fun LoadF32AsF64(raw: Slice[U8], idx: I64) -> F64 {
+	F32.FromBits(ReadU32LEFast(raw, idx * 4)) as F64
+}
+
+@Inline
+fun LoadI64(raw: Slice[U8], idx: I64) -> I64 {
+	ReadU64LEFast(raw, idx * 8) as I64
+}
+
+@Inline
+fun LoadI32AsI64(raw: Slice[U8], idx: I64) -> I64 {
+	ReadU32LEFast(raw, idx * 4) as I32 as I64
+}
+
+@Inline
+fun LoadI16AsI64(raw: Slice[U8], idx: I64) -> I64 {
+	ReadU16LEFast(raw, idx * 2) as I16 as I64
+}
+
+fun SumF64NoNull(raw: Slice[U8], n: I64) -> F64 {
+	var acc0 = simd.F64x2.Zero()
+	var acc1 = simd.F64x2.Zero()
+	var i: I64 = 0
+	for n - i >= 4 {
+		let base = i * 8
+		_ = raw[base + 31]
+		let x0 = F64.FromBits(ReadU64LEFast(raw, base))
+		let x1 = F64.FromBits(ReadU64LEFast(raw, base + 8))
+		let x2 = F64.FromBits(ReadU64LEFast(raw, base + 16))
+		let x3 = F64.FromBits(ReadU64LEFast(raw, base + 24))
+		acc0 = acc0 + simd.F64x2.New(x0, x1)
+		acc1 = acc1 + simd.F64x2.New(x2, x3)
+		i += 4
+	}
+	var sum = (acc0 + acc1).Sum()
+	for i < n {
+		sum += LoadF64(raw, i)
+		i += 1
+	}
+	sum
+}
+
+fun SumF64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64) -> ?F64 {
+	if n == 0 {
+		return .None
+	}
+	match validity {
+		.None => .Some(SumF64NoNull(raw, n))
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .None
+			}
+			if (bm.BitOffset() & 7) == 0 {
+				let vraw = bm.Buffer().AsSlice()
+				let vStart = bm.BitOffset() >> 3
+				var acc0 = simd.F64x2.Zero()
+				var acc1 = simd.F64x2.Zero()
+				var tailSum: F64 = 0.0
+				let fullBytes = n >> 3
+				var bIdx: I64 = 0
+				for bIdx < fullBytes {
+					let vb = vraw[vStart + bIdx]
+					let rowBase = bIdx << 3
+					if vb == 0xFFu8 {
+						let base = rowBase * 8
+						_ = raw[base + 63]
+						let x0 = F64.FromBits(ReadU64LEFast(raw, base))
+						let x1 = F64.FromBits(ReadU64LEFast(raw, base + 8))
+						let x2 = F64.FromBits(ReadU64LEFast(raw, base + 16))
+						let x3 = F64.FromBits(ReadU64LEFast(raw, base + 24))
+						let x4 = F64.FromBits(ReadU64LEFast(raw, base + 32))
+						let x5 = F64.FromBits(ReadU64LEFast(raw, base + 40))
+						let x6 = F64.FromBits(ReadU64LEFast(raw, base + 48))
+						let x7 = F64.FromBits(ReadU64LEFast(raw, base + 56))
+						acc0 = acc0 + simd.F64x2.New(x0, x1) + simd.F64x2.New(x4, x5)
+						acc1 = acc1 + simd.F64x2.New(x2, x3) + simd.F64x2.New(x6, x7)
+					} else if vb != 0u8 {
+						var m = vb as U64
+						for m != 0u64 {
+							let tz = bits.TrailingZeros64(m)
+							tailSum += LoadF64(raw, rowBase + tz)
+							m = m & m - 1u64
+						}
+					}
+					bIdx += 1
+				}
+				var i = fullBytes << 3
+				for i < n {
+					if bm.IsValid(i) {
+						tailSum += LoadF64(raw, i)
+					}
+					i += 1
+				}
+				return .Some((acc0 + acc1).Sum() + tailSum)
+			}
+			var sum: F64 = 0.0
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					sum += LoadF64(raw, i)
+				}
+				i += 1
+			}
+			.Some(sum)
+		}
+	}
+}
+
+fun SumF32AsF64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64) -> ?F64 {
+	if n == 0 {
+		return .None
+	}
+	match validity {
+		.None => {
+			var acc0 = simd.F64x2.Zero()
+			var acc1 = simd.F64x2.Zero()
+			var i: I64 = 0
+			for n - i >= 4 {
+				let base = i * 4
+				_ = raw[base + 15]
+				let x0 = F32.FromBits(ReadU32LEFast(raw, base)) as F64
+				let x1 = F32.FromBits(ReadU32LEFast(raw, base + 4)) as F64
+				let x2 = F32.FromBits(ReadU32LEFast(raw, base + 8)) as F64
+				let x3 = F32.FromBits(ReadU32LEFast(raw, base + 12)) as F64
+				acc0 = acc0 + simd.F64x2.New(x0, x1)
+				acc1 = acc1 + simd.F64x2.New(x2, x3)
+				i += 4
+			}
+			var sum = (acc0 + acc1).Sum()
+			for i < n {
+				sum += LoadF32AsF64(raw, i)
+				i += 1
+			}
+			.Some(sum)
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .None
+			}
+			var sum: F64 = 0.0
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					sum += LoadF32AsF64(raw, i)
+				}
+				i += 1
+			}
+			.Some(sum)
+		}
+	}
+}
+
+fun MinMaxF64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64, isMax: Bool) -> ?F64 {
+	if n == 0 {
+		return .None
+	}
+	var hasFinite = false
+	var sawNaN = false
+	var best: F64 = 0.0
+	match validity {
+		.None => {
+			var i: I64 = 0
+			if isMax {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let x0 = F64.FromBits(ReadU64LEFast(raw, base))
+					let x1 = F64.FromBits(ReadU64LEFast(raw, base + 8))
+					let x2 = F64.FromBits(ReadU64LEFast(raw, base + 16))
+					let x3 = F64.FromBits(ReadU64LEFast(raw, base + 24))
+					if x0 == x0 && x1 == x1 && x2 == x2 && x3 == x3 {
+						let m01 = if x0 > x1 { x0 } else { x1 }
+						let m23 = if x2 > x3 { x2 } else { x3 }
+						let m4 = if m01 > m23 { m01 } else { m23 }
+						if !hasFinite || m4 > best {
+							best = m4
+							hasFinite = true
+						}
+					} else {
+						var k: I64 = 0
+						for k < 4 {
+							let x = LoadF64(raw, i + k)
+							if x != x {
+								sawNaN = true
+							} else if !hasFinite || x > best {
+								best = x
+								hasFinite = true
+							}
+							k += 1
+						}
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadF64(raw, i)
+					if x != x {
+						sawNaN = true
+					} else if !hasFinite || x > best {
+						best = x
+						hasFinite = true
+					}
+					i += 1
+				}
+			} else {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let x0 = F64.FromBits(ReadU64LEFast(raw, base))
+					let x1 = F64.FromBits(ReadU64LEFast(raw, base + 8))
+					let x2 = F64.FromBits(ReadU64LEFast(raw, base + 16))
+					let x3 = F64.FromBits(ReadU64LEFast(raw, base + 24))
+					if x0 == x0 && x1 == x1 && x2 == x2 && x3 == x3 {
+						let m01 = if x0 < x1 { x0 } else { x1 }
+						let m23 = if x2 < x3 { x2 } else { x3 }
+						let m4 = if m01 < m23 { m01 } else { m23 }
+						if !hasFinite || m4 < best {
+							best = m4
+							hasFinite = true
+						}
+					} else {
+						var k: I64 = 0
+						for k < 4 {
+							let x = LoadF64(raw, i + k)
+							if x != x {
+								sawNaN = true
+							} else if !hasFinite || x < best {
+								best = x
+								hasFinite = true
+							}
+							k += 1
+						}
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadF64(raw, i)
+					if x != x {
+						sawNaN = true
+					} else if !hasFinite || x < best {
+						best = x
+						hasFinite = true
+					}
+					i += 1
+				}
+			}
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .None
+			}
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					let x = LoadF64(raw, i)
+					if x != x {
+						sawNaN = true
+					} else if !hasFinite || (if isMax { x > best } else { x < best }) {
+						best = x
+						hasFinite = true
+					}
+				}
+				i += 1
+			}
+		}
+	}
+	if hasFinite {
+		.Some(best)
+	} else if sawNaN {
+		.Some(F64.FromBits(0x7FF8000000000000u64))
+	} else {
+		.None
+	}
+}
+
+fun SumI64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64) -> ?I64 ! ArrowError {
+	if n == 0 {
+		return .Ok(.None)
+	}
+	match validity {
+		.None => {
+			var sum: I64 = 0
+			var i: I64 = 0
+			for n - i >= 4 {
+				let base = i * 8
+				_ = raw[base + 31]
+				let v0 = ReadU64LEFast(raw, base) as I64
+				let v1 = ReadU64LEFast(raw, base + 8) as I64
+				let v2 = ReadU64LEFast(raw, base + 16) as I64
+				let v3 = ReadU64LEFast(raw, base + 24) as I64
+				sum = try CheckedAddI64(sum, v0)
+				sum = try CheckedAddI64(sum, v1)
+				sum = try CheckedAddI64(sum, v2)
+				sum = try CheckedAddI64(sum, v3)
+				i += 4
+			}
+			for i < n {
+				sum = try CheckedAddI64(sum, LoadI64(raw, i))
+				i += 1
+			}
+			.Ok(.Some(sum))
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .Ok(.None)
+			}
+			var sum: I64 = 0
+			if (bm.BitOffset() & 7) == 0 {
+				let vraw = bm.Buffer().AsSlice()
+				let vStart = bm.BitOffset() >> 3
+				let fullBytes = n >> 3
+				var bIdx: I64 = 0
+				for bIdx < fullBytes {
+					let vb = vraw[vStart + bIdx]
+					let rowBase = bIdx << 3
+					if vb == 0xFFu8 {
+						var k: I64 = 0
+						for k < 8 {
+							sum = try CheckedAddI64(sum, LoadI64(raw, rowBase + k))
+							k += 1
+						}
+					} else if vb != 0u8 {
+						var m = vb as U64
+						for m != 0u64 {
+							let tz = bits.TrailingZeros64(m)
+							sum = try CheckedAddI64(sum, LoadI64(raw, rowBase + tz))
+							m = m & m - 1u64
+						}
+					}
+					bIdx += 1
+				}
+				var i = fullBytes << 3
+				for i < n {
+					if bm.IsValid(i) {
+						sum = try CheckedAddI64(sum, LoadI64(raw, i))
+					}
+					i += 1
+				}
+				return .Ok(.Some(sum))
+			}
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					sum = try CheckedAddI64(sum, LoadI64(raw, i))
+				}
+				i += 1
+			}
+			.Ok(.Some(sum))
+		}
+	}
+}
+
+fun SumI32AsI64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64) -> ?I64 ! ArrowError {
+	if n == 0 {
+		return .Ok(.None)
+	}
+	match validity {
+		.None => {
+			// Up to 2^31 I32 elements cannot overflow I64; sum in blocks of 256 with 1 check per block.
+			var total: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				let end = if i + 256 < n { i + 256 } else { n }
+				var block: I64 = 0
+				for end - i >= 4 {
+					let base = i * 4
+					_ = raw[base + 15]
+					let a0 = ReadU32LEFast(raw, base) as I32 as I64
+					let a1 = ReadU32LEFast(raw, base + 4) as I32 as I64
+					let a2 = ReadU32LEFast(raw, base + 8) as I32 as I64
+					let a3 = ReadU32LEFast(raw, base + 12) as I32 as I64
+					block += a0 + a1 + (a2 + a3)
+					i += 4
+				}
+				for i < end {
+					block += LoadI32AsI64(raw, i)
+					i += 1
+				}
+				total = try CheckedAddI64(total, block)
+			}
+			.Ok(.Some(total))
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .Ok(.None)
+			}
+			var sum: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					sum = try CheckedAddI64(sum, LoadI32AsI64(raw, i))
+				}
+				i += 1
+			}
+			.Ok(.Some(sum))
+		}
+	}
+}
+
+fun MinMaxI64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64, isMax: Bool) -> ?I64 {
+	if n == 0 {
+		return .None
+	}
+	match validity {
+		.None => {
+			var best = LoadI64(raw, 0)
+			var i: I64 = 1
+			if isMax {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let v0 = ReadU64LEFast(raw, base) as I64
+					let v1 = ReadU64LEFast(raw, base + 8) as I64
+					let v2 = ReadU64LEFast(raw, base + 16) as I64
+					let v3 = ReadU64LEFast(raw, base + 24) as I64
+					let m01 = if v0 > v1 { v0 } else { v1 }
+					let m23 = if v2 > v3 { v2 } else { v3 }
+					let m4 = if m01 > m23 { m01 } else { m23 }
+					if m4 > best {
+						best = m4
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadI64(raw, i)
+					if x > best {
+						best = x
+					}
+					i += 1
+				}
+			} else {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let v0 = ReadU64LEFast(raw, base) as I64
+					let v1 = ReadU64LEFast(raw, base + 8) as I64
+					let v2 = ReadU64LEFast(raw, base + 16) as I64
+					let v3 = ReadU64LEFast(raw, base + 24) as I64
+					let m01 = if v0 < v1 { v0 } else { v1 }
+					let m23 = if v2 < v3 { v2 } else { v3 }
+					let m4 = if m01 < m23 { m01 } else { m23 }
+					if m4 < best {
+						best = m4
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadI64(raw, i)
+					if x < best {
+						best = x
+					}
+					i += 1
+				}
+			}
+			.Some(best)
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .None
+			}
+			var hasVal = false
+			var best: I64 = 0
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					let x = LoadI64(raw, i)
+					if !hasVal || (if isMax { x > best } else { x < best }) {
+						best = x
+						hasVal = true
+					}
+				}
+				i += 1
+			}
+			if hasVal { .Some(best) } else { .None }
+		}
+	}
+}

@@ -4,7 +4,6 @@
 import core.bits
 import arrow.schema {
 	ArrowError
-	ArrowErrorKind
 	DataType
 	Field
 	HasRemaining
@@ -19,7 +18,15 @@ import arrow.schema {
 	Schema
 	TimeUnit
 }
-import arrow.buffer { AlignUp; BitCeilBytes; Buffer; BufferBuilder; IPC_ALIGNMENT; NullBitmap }
+import arrow.buffer {
+	AlignUp
+	BitCeilBytes
+	Buffer
+	BufferBuilder
+	IPC_ALIGNMENT
+	NullBitmap
+	ReadU32LEFast
+}
 import arrow.array {
 	ArrowArray
 	BinaryArray
@@ -533,79 +540,64 @@ fun CollectArrayBuffers(
 		}
 		.Utf8(a) => {
 			AppendValidityBuffer(body, bufDescs, a.Validity())
-			let offBuf = a.OffsetsBuffer()
-			let base = match offBuf.GetI32(0) {
-				.Some(v) => v
-				.None => 0i32
-			}
-			let last = match offBuf.GetI32(a.Len() * 4) {
-				.Some(v) => v
-				.None => base
-			}
-			let rebased = BufferBuilder.WithCapacity((a.Len() + 1) * 4)
-			var i: I64 = 0
-			for i <= a.Len() {
-				let cur = match offBuf.GetI32(i * 4) {
-					.Some(v) => v
-					.None => base
+			let offRaw = a.OffsetsBuffer().AsSlice()
+			let count = a.Len()
+			let base = ReadU32LEFast(offRaw, 0) as I32
+			let last = ReadU32LEFast(offRaw, count * 4) as I32
+			if base == 0i32 {
+				AppendBodyBuffer(body, bufDescs, offRaw[0..(count + 1) * 4])
+			} else {
+				let rebased = BufferBuilder.WithCapacity((count + 1) * 4)
+				var i: I64 = 0
+				for i <= count {
+					let cur = ReadU32LEFast(offRaw, i * 4) as I32
+					rebased.AppendI32(cur - base)
+					i += 1
 				}
-				rebased.AppendI32(cur - base)
-				i += 1
+				AppendBodyBuffer(body, bufDescs, rebased.AsSlice())
 			}
-			let rebBuf = rebased.Finish()
-			AppendBodyBuffer(body, bufDescs, rebBuf.AsSlice())
 			let sliceData = a.DataBuffer().AsSlice()[base as I64..last as I64]
 			AppendBodyBuffer(body, bufDescs, sliceData)
 		}
 		.Binary(a) => {
 			AppendValidityBuffer(body, bufDescs, a.Validity())
-			let offBuf = a.OffsetsBuffer()
-			let base = match offBuf.GetI32(0) {
-				.Some(v) => v
-				.None => 0i32
-			}
-			let last = match offBuf.GetI32(a.Len() * 4) {
-				.Some(v) => v
-				.None => base
-			}
-			let rebased = BufferBuilder.WithCapacity((a.Len() + 1) * 4)
-			var i: I64 = 0
-			for i <= a.Len() {
-				let cur = match offBuf.GetI32(i * 4) {
-					.Some(v) => v
-					.None => base
+			let offRaw = a.OffsetsBuffer().AsSlice()
+			let count = a.Len()
+			let base = ReadU32LEFast(offRaw, 0) as I32
+			let last = ReadU32LEFast(offRaw, count * 4) as I32
+			if base == 0i32 {
+				AppendBodyBuffer(body, bufDescs, offRaw[0..(count + 1) * 4])
+			} else {
+				let rebased = BufferBuilder.WithCapacity((count + 1) * 4)
+				var i: I64 = 0
+				for i <= count {
+					let cur = ReadU32LEFast(offRaw, i * 4) as I32
+					rebased.AppendI32(cur - base)
+					i += 1
 				}
-				rebased.AppendI32(cur - base)
-				i += 1
+				AppendBodyBuffer(body, bufDescs, rebased.AsSlice())
 			}
-			let rebBuf = rebased.Finish()
-			AppendBodyBuffer(body, bufDescs, rebBuf.AsSlice())
 			let sliceData = a.DataBuffer().AsSlice()[base as I64..last as I64]
 			AppendBodyBuffer(body, bufDescs, sliceData)
 		}
 		.List(a) => {
 			AppendValidityBuffer(body, bufDescs, a.Validity())
-			let offBuf = a.OffsetsBuffer()
-			let base = match offBuf.GetI32(0) {
-				.Some(v) => v
-				.None => 0i32
-			}
-			let last = match offBuf.GetI32(a.Len() * 4) {
-				.Some(v) => v
-				.None => base
-			}
-			let rebased = BufferBuilder.WithCapacity((a.Len() + 1) * 4)
-			var i: I64 = 0
-			for i <= a.Len() {
-				let cur = match offBuf.GetI32(i * 4) {
-					.Some(v) => v
-					.None => base
+			let offRaw = a.OffsetsBuffer().AsSlice()
+			let count = a.Len()
+			let base = ReadU32LEFast(offRaw, 0) as I32
+			let last = ReadU32LEFast(offRaw, count * 4) as I32
+			if base == 0i32 {
+				AppendBodyBuffer(body, bufDescs, offRaw[0..(count + 1) * 4])
+			} else {
+				let rebased = BufferBuilder.WithCapacity((count + 1) * 4)
+				var i: I64 = 0
+				for i <= count {
+					let cur = ReadU32LEFast(offRaw, i * 4) as I32
+					rebased.AppendI32(cur - base)
+					i += 1
 				}
-				rebased.AppendI32(cur - base)
-				i += 1
+				AppendBodyBuffer(body, bufDescs, rebased.AsSlice())
 			}
-			let rebBuf = rebased.Finish()
-			AppendBodyBuffer(body, bufDescs, rebBuf.AsSlice())
 			let childSlice = try a.Values().Slice(base as I64, (last - base) as I64)
 			try CollectArrayBuffers(childSlice, nodes, bufDescs, body)
 		}
@@ -812,12 +804,12 @@ fun WriteFramedMessage(out: BufferBuilder, msgType: U8, payload: Slice[U8], body
 	meta.AppendI64(bodyPaddedLen)
 	meta.AppendBytes(payload)
 	meta.PadToAlignment(IPC_ALIGNMENT)
-	let metaBuf = meta.Finish()
-	let metaLen = metaBuf.Len()
+	let metaSlice = meta.AsSlice()
+	let metaLen = metaSlice.Len()
 
 	out.AppendU32(IPC_CONTINUATION)
 	out.AppendU32(metaLen as U32)
-	out.AppendBytes(metaBuf.AsSlice())
+	out.AppendBytes(metaSlice)
 	if body.Len() > 0 {
 		out.AppendBytes(body)
 		let pad = bodyPaddedLen - body.Len()
@@ -840,9 +832,8 @@ fun WriteEosMarker(out: BufferBuilder) {
 fun WriteSchemaMessage(out: BufferBuilder, schema: Schema) -> FileBlock ! ArrowError {
 	let payload = BufferBuilder.WithCapacity(64)
 	try WriteSchemaPayload(payload, schema)
-	let pBuf = payload.Finish()
 	let empty = Buffer.Empty()
-	WriteFramedMessage(out, MSG_SCHEMA, pBuf.AsSlice(), empty.AsSlice())
+	WriteFramedMessage(out, MSG_SCHEMA, payload.AsSlice(), empty.AsSlice())
 }
 
 fun WriteRecordBatchMessage(out: BufferBuilder, batch: RecordBatch) -> FileBlock ! ArrowError {
@@ -856,7 +847,6 @@ fun WriteRecordBatchMessage(out: BufferBuilder, batch: RecordBatch) -> FileBlock
 		i += 1
 	}
 	body.PadToAlignment(IPC_ALIGNMENT)
-	let bodyBuf = body.Finish()
 
 	let payload = BufferBuilder.WithCapacity(16 + nodes.Len() * 16 + bufDescs.Len() * 16)
 	payload.AppendI64(batch.NumRows())
@@ -874,8 +864,7 @@ fun WriteRecordBatchMessage(out: BufferBuilder, batch: RecordBatch) -> FileBlock
 		payload.AppendI64(bufDescs[bIdx].length)
 		bIdx += 1
 	}
-	let pBuf = payload.Finish()
-	WriteFramedMessage(out, MSG_RECORD_BATCH, pBuf.AsSlice(), bodyBuf.AsSlice())
+	WriteFramedMessage(out, MSG_RECORD_BATCH, payload.AsSlice(), body.AsSlice())
 }
 
 struct ParsedMessage {
@@ -1011,8 +1000,9 @@ fun CheckZeroPadding(pad: Slice[U8]) -> Unit ! ArrowError {
 // Public IPC Stream Codec
 // ============================================================================
 
-/// Encodes `schema` and `batches` in Arrow IPC Stream format (Schema message + RecordBatch messages + EOS marker).
-pub fun EncodeStream(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! ArrowError {
+/// Zero-allocation Arrow IPC Stream encoding into caller-owned `out` buffer (cleared before writing).
+pub fun EncodeStreamInto(schema: Schema, batches: Slice[RecordBatch], out: List[U8]) -> Unit ! ArrowError {
+	out.Clear()
 	var i: I64 = 0
 	for i < batches.Len() {
 		if batches[i].Schema() != schema {
@@ -1020,17 +1010,22 @@ pub fun EncodeStream(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! 
 		}
 		i += 1
 	}
-	let out = BufferBuilder.WithCapacity(256)
-	_ = try WriteSchemaMessage(out, schema)
+	let bb = BufferBuilder.WithCapacity(256)
+	_ = try WriteSchemaMessage(bb, schema)
 	var b: I64 = 0
 	for b < batches.Len() {
-		_ = try WriteRecordBatchMessage(out, batches[b])
+		_ = try WriteRecordBatchMessage(bb, batches[b])
 		b += 1
 	}
-	WriteEosMarker(out)
-	let buf = out.Finish()
-	let result = List[U8].WithCapacity(buf.Len())
-	result.AppendSlice(buf.AsSlice())
+	WriteEosMarker(bb)
+	bb.FinishInto(out)
+	.Ok(.())
+}
+
+/// Encodes `schema` and `batches` in Arrow IPC Stream format (Schema message + RecordBatch messages + EOS marker).
+pub fun EncodeStream(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! ArrowError {
+	let result = List[U8].WithCapacity(256)
+	try EncodeStreamInto(schema, batches, result)
 	.Ok(result)
 }
 
@@ -1098,8 +1093,9 @@ fun MagicMatches(slice: Slice[U8]) -> Bool {
 	true
 }
 
-/// Encodes `schema` and `batches` in Arrow IPC File format (`"ARROW1"` header, aligned messages, footer, `"ARROW1"` trailer).
-pub fun EncodeFile(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! ArrowError {
+/// Zero-allocation Arrow IPC File encoding into caller-owned `out` buffer (cleared before writing).
+pub fun EncodeFileInto(schema: Schema, batches: Slice[RecordBatch], out: List[U8]) -> Unit ! ArrowError {
+	out.Clear()
 	var i: I64 = 0
 	for i < batches.Len() {
 		if batches[i].Schema() != schema {
@@ -1107,19 +1103,19 @@ pub fun EncodeFile(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! Ar
 		}
 		i += 1
 	}
-	let out = BufferBuilder.WithCapacity(256)
+	let bb = BufferBuilder.WithCapacity(256)
 	// 8-byte aligned header magic: "ARROW1\0\0"
-	out.AppendBytes(IPC_MAGIC)
-	out.AppendZeros(2)
+	bb.AppendBytes(IPC_MAGIC)
+	bb.AppendZeros(2)
 
-	_ = try WriteSchemaMessage(out, schema)
+	_ = try WriteSchemaMessage(bb, schema)
 	let blocks = List[FileBlock].WithCapacity(batches.Len())
 	var b: I64 = 0
 	for b < batches.Len() {
-		blocks.Push(try WriteRecordBatchMessage(out, batches[b]))
+		blocks.Push(try WriteRecordBatchMessage(bb, batches[b]))
 		b += 1
 	}
-	WriteEosMarker(out)
+	WriteEosMarker(bb)
 
 	// Footer payload: version + schema + block index table.
 	let footer = BufferBuilder.WithCapacity(64 + blocks.Len() * 20)
@@ -1133,14 +1129,19 @@ pub fun EncodeFile(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! Ar
 		footer.AppendI64(blocks[k].bodyLength)
 		k += 1
 	}
-	let footerBuf = footer.Finish()
-	out.AppendBytes(footerBuf.AsSlice())
-	out.AppendI32(footerBuf.Len() as I32)
-	out.AppendBytes(IPC_MAGIC)
+	let footerSlice = footer.AsSlice()
+	bb.AppendBytes(footerSlice)
+	bb.AppendI32(footerSlice.Len() as I32)
+	bb.AppendBytes(IPC_MAGIC)
 
-	let full = out.Finish()
-	let result = List[U8].WithCapacity(full.Len())
-	result.AppendSlice(full.AsSlice())
+	bb.FinishInto(out)
+	.Ok(.())
+}
+
+/// Encodes `schema` and `batches` in Arrow IPC File format (`"ARROW1"` header, aligned messages, footer, `"ARROW1"` trailer).
+pub fun EncodeFile(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! ArrowError {
+	let result = List[U8].WithCapacity(256)
+	try EncodeFileInto(schema, batches, result)
 	.Ok(result)
 }
 
@@ -1240,6 +1241,13 @@ pub fun DecodeFileWithOptions(data: Slice[U8], opts: IpcOptions) -> IpcStreamDat
 	}
 
 	.Ok(IpcStreamData{ schema: footerSchema; batches: batches })
+}
+
+/// Convenience helper: encodes a single `RecordBatch` into caller-owned `out` buffer.
+pub fun EncodeRecordBatchInto(batch: RecordBatch, out: List[U8]) -> Unit ! ArrowError {
+	let list = List[RecordBatch].WithCapacity(1)
+	list.Push(batch)
+	EncodeStreamInto(batch.Schema(), list.AsSlice(), out)
 }
 
 /// Convenience helper: encodes a single `RecordBatch` as a self-contained Arrow IPC stream.
