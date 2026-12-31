@@ -1,7 +1,7 @@
 [package]
 name = "arrow"
-version = "0.2.1"
-lin = ">=0.22.0-rc.1"
+version = "0.2.2"
+lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin Apache Arrow columnar memory format, zero-copy buffers & validity bitmaps, typed & nested arrays, RecordBatch, Arrow IPC stream/file codec, and vectorized compute kernels."
 description_zh = "纯 Lin Apache Arrow 列式内存格式、零拷贝缓冲区与空值位图、强类型及嵌套数组、RecordBatch、Arrow IPC 流/文件编解码与向量化计算内核。"
