@@ -1,0 +1,48 @@
+# arrow (Lin Programming Language)
+
+> Pure-Lin (`[pure]`, zero FFI, zero `unsafe`, zero external dependencies) Apache Arrow columnar memory format, IPC stream/file codec, and vectorized compute core (`v0.2.3`, `Lin >=0.22.0`, Apache-2.0).
+
+- Repository: https://github.com/lin-community/arrow
+- Architecture: docs/ARCHITECTURE.md
+- Roadmap: docs/ROADMAP.md
+- Version: 0.2.3 (`Lin >= 0.22.0`)
+- License: Apache-2.0
+- Targets: native (`aarch64-macos`, `x86_64-linux`, `windows`) and `wasm32-wasi`
+
+## Core Public APIs
+
+- **Schema (`arrow.schema`)**: `DataType` (`Null`, `Boolean`, `Int8/16/32/64`, `UInt8/16/32/64`, `Float32/64`, `Utf8`, `Binary`, `Date32`, `Timestamp`, `List`, `Struct`), `Field`, `Schema`, `ArrowError`.
+- **Buffer & Bitmap (`arrow.buffer`)**: 64-byte-padded immutable `Buffer`, `BufferBuilder` (`Finish`, `FinishInto`), LSB-first `NullBitmap` (`NullCount`, zero-copy bit-offset slice).
+- **Arrays (`arrow.array`)**: `ArrowArray`, `BoolArray`, typed numeric/temporal arrays, `Utf8Array` (SIMD `IsValidUtf8`), `BinaryArray`, `ListArray`, `StructArray`, typed builders (`Int64Builder`, `Float64Builder`, etc.), `ConcatArrays`.
+- **RecordBatch (`arrow.batch`)**: `RecordBatch.New`, `Slice`, `Project`, `ProjectByNames`, `ColumnByName`, `Empty`, `Concat`.
+- **IPC (`arrow.ipc`)**: `EncodeStream`, `EncodeStreamInto`, `DecodeStream`, `EncodeFile`, `EncodeFileInto`, `DecodeFile`, `EncodeRecordBatchInto`, `IpcOptions`.
+- **Compute (`arrow.compute`)**: `Filter`, `FilterBatch`, `FilterIndicesInto`, `Take`, `TakeBatch`, `Compare*Scalar`, Kleene `And`/`Or`/`Not`, `CountValid`, `CountNull`, `SumInt64`/`SumUInt64`/`SumFloat64`, `Min*`/`Max*`, `Mean`, `SortIndices`, `SortIndicesInto`, `SortArray`, `SortBatch`, `SortBatchByName`, `SortOptions`.
+
+## Quick Start
+
+```lin
+import arrow { Field, Float64Builder, Int64Builder, RecordBatch, Schema, EncodeFile, DecodeFile }
+
+let schema = try Schema.New([Field.New("id", .Int64, false), Field.New("score", .Float64, true)])
+var ids = Int64Builder.New()
+ids.Append(1)
+var scores = Float64Builder.New()
+scores.Append(42.5)
+let batch = try RecordBatch.New(schema, [.Int64(ids.Finish()), .Float64(scores.Finish())])
+let wire = try EncodeFile(schema, [batch].AsSlice())
+let loaded = try DecodeFile(wire.AsSlice())
+```
+
+## Measured Benchmarks (`aarch64-macos`, `Lin 0.22.0-rc.1 --opt speed`)
+
+- `Kleene Or` (200k rows): `0.235 ms`
+- `SortIndices Float64` (50k rows): `8.75 ms`
+- `SumFloat64` (200k rows, 10% nulls): `0.940 ms`
+- `IPC EncodeFile` (100k x 3 cols): `0.629 ms`
+- `IPC DecodeFile` (100k x 3 cols): `1.044 ms`
+- `IsValidUtf8` (256 KiB ASCII): `0.036 ms` (`~7.2 GB/s`)
+
+## Known Limitations
+
+- Zero-FFI pure Lin only (no Arrow C Data Interface FFI struct import/export).
+- `DictionaryArray`, `Decimal128`, and compressed IPC body buffers (LZ4/Zstd) are not yet included.
