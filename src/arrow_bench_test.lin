@@ -1,0 +1,310 @@
+//! Deterministic microbenchmarks for `arrow` builders, compute kernels, sort, and IPC codec.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import arrow {
+	And
+	ArrowArray
+	CompareFloat64Scalar
+	CompareInt64Scalar
+	DecodeStream
+	EncodeStream
+	EncodeStreamInto
+	Field
+	Filter
+	FilterIndicesInto
+	Float64Builder
+	Int64Builder
+	MaxInt64
+	MinInt64
+	Or
+	RecordBatch
+	Schema
+	SortIndices
+	SortIndicesInto
+	SortOptions
+	SumFloat64
+	SumInt64
+	Take
+	Utf8Builder
+}
+
+fun BenchBuildInt64(n: I64, withNulls: Bool) -> ArrowArray {
+	var b = Int64Builder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		if withNulls && i % 13 == 0 {
+			b.AppendNull()
+		} else {
+			b.Append((i * 1103515245 + 12345) % 100000 - 50000)
+		}
+		i += 1
+	}
+	.Int64(b.Finish())
+}
+
+fun BenchBuildFloat64(n: I64, withNulls: Bool) -> ArrowArray {
+	var b = Float64Builder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		if withNulls && i % 13 == 0 {
+			b.AppendNull()
+		} else {
+			b.Append((i * 37 % 997 - 498) as F64 * 0.25)
+		}
+		i += 1
+	}
+	.Float64(b.Finish())
+}
+
+struct BenchBatch {
+	schema: Schema
+	batch: RecordBatch
+}
+
+fun BenchBuildRecordBatch(n: I64) -> BenchBatch {
+	let schema = match Schema.New([
+		Field.New("id", .Int64, true), Field.New("val", .Float64, true),
+		Field.New("tag", .Utf8, false),
+	]) {
+		.Ok(s) => s
+		.Err(_) => panic "bench schema failed"
+	}
+	var ib = Int64Builder.WithCapacity(n)
+	var fb = Float64Builder.WithCapacity(n)
+	var ub = Utf8Builder.WithCapacity(n, n * 8)
+	var i: I64 = 0
+	for i < n {
+		if i % 17 == 0 {
+			ib.AppendNull()
+			fb.AppendNull()
+		} else {
+			ib.Append(i * 13 - 5000)
+			fb.Append(i as F64 * 0.5 - 250.0)
+		}
+		let tag = if i % 4 == 0 {
+			"alpha-00"
+		} else if i % 4 == 1 {
+			"beta-001"
+		} else if i % 4 == 2 {
+			"gamma-02"
+		} else {
+			"delta-03"
+		}
+		match ub.Append(tag) {
+			.Ok(_) => {}
+			.Err(_) => panic "bench utf8 append failed"
+		}
+		i += 1
+	}
+	let batch = match RecordBatch.New(schema, [.Int64(ib.Finish()), .Float64(fb.Finish()), .Utf8(ub.Finish())]) {
+		.Ok(rb) => rb
+		.Err(_) => panic "bench batch failed"
+	}
+	BenchBatch(schema, batch)
+}
+
+@Bench
+fun BenchBuilderInt64_4096(b: ^testing.Bench) {
+	let n: I64 = 4096
+	b.SetBytes(n * 8)
+	b.Iter { =>
+		var builder = Int64Builder.WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			builder.Append(i * 7 - 1024)
+			i += 1
+		}
+		let arr = builder.Finish()
+		b.Keep(arr.Len())
+	}
+}
+
+@Bench
+fun BenchBuilderUtf8_1024(b: ^testing.Bench) {
+	let n: I64 = 1024
+	b.SetBytes(n * 8)
+	b.Iter { =>
+		var builder = Utf8Builder.WithCapacity(n, n * 8)
+		var i: I64 = 0
+		for i < n {
+			match builder.Append("row-item") {
+				.Ok(_) => {}
+				.Err(_) => {}
+			}
+			i += 1
+		}
+		let arr = builder.Finish()
+		b.Keep(arr.Len())
+	}
+}
+
+@Bench
+fun BenchSumInt64_4096(b: ^testing.Bench) {
+	let arr = BenchBuildInt64(4096, true)
+	b.SetBytes(4096 * 8)
+	b.Iter { =>
+		match SumInt64(arr) {
+			.Ok(.Some(v)) => b.Keep(v)
+			_ => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSumFloat64_4096(b: ^testing.Bench) {
+	let arr = BenchBuildFloat64(4096, true)
+	b.SetBytes(4096 * 8)
+	b.Iter { =>
+		match SumFloat64(arr) {
+			.Ok(.Some(v)) => b.Keep(v as I64)
+			_ => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchMinMaxInt64_4096(b: ^testing.Bench) {
+	let arr = BenchBuildInt64(4096, true)
+	b.SetBytes(4096 * 8)
+	b.Iter { =>
+		let lo = match MinInt64(arr) {
+			.Ok(.Some(v)) => v
+			_ => 0
+		}
+		let hi = match MaxInt64(arr) {
+			.Ok(.Some(v)) => v
+			_ => 0
+		}
+		b.Keep(lo + hi)
+	}
+}
+
+@Bench
+fun BenchCompareAndOr_4096(b: ^testing.Bench) {
+	let n: I64 = 4096
+	var ib = Int64Builder.WithCapacity(n)
+	var fb = Float64Builder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		if i % 19 == 0 {
+			ib.AppendNull()
+			fb.AppendNull()
+		} else {
+			ib.Append(i - 2048)
+			fb.Append((i % 200 - 100) as F64)
+		}
+		i += 1
+	}
+	let ia = ib.Finish()
+	let fa = fb.Finish()
+	b.SetBytes(n * 16)
+	b.Iter { =>
+		let m1 = CompareInt64Scalar(ia, .Ge, 0)
+		let m2 = CompareFloat64Scalar(fa, .Lt, 25.0)
+		let m3 = match And(m1, m2) {
+			.Ok(x) => x
+			.Err(_) => m1
+		}
+		let m4 = match Or(m3, m2) {
+			.Ok(x) => x
+			.Err(_) => m3
+		}
+		b.Keep(m4.Len())
+	}
+}
+
+@Bench
+fun BenchFilterTakeInt64_4096(b: ^testing.Bench) {
+	let n: I64 = 4096
+	var ib = Int64Builder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		ib.Append(i * 3 - 6000)
+		i += 1
+	}
+	let ia = ib.Finish()
+	let arr = ArrowArray.Int64(ia)
+	let mask = CompareInt64Scalar(ia, .Gt, 0)
+	let idxScratch = List[I64].New()
+	FilterIndicesInto(mask, idxScratch)
+	var idxBuilder = Int64Builder.WithCapacity(idxScratch.Len())
+	for idx in idxScratch {
+		idxBuilder.Append(idx)
+	}
+	let takeIdx = idxBuilder.Finish()
+	b.SetBytes(n * 8)
+	b.Iter { =>
+		let fLen = match Filter(arr, mask) {
+			.Ok(out) => out.Len()
+			.Err(_) => 0
+		}
+		let tLen = match Take(arr, takeIdx) {
+			.Ok(out) => out.Len()
+			.Err(_) => 0
+		}
+		b.Keep(fLen + tLen)
+	}
+}
+
+@Bench
+fun BenchSortIndicesInt64_2048(b: ^testing.Bench) {
+	let arr = BenchBuildInt64(2048, true)
+	let outIdx = List[I64].New()
+	b.SetBytes(2048 * 8)
+	b.Iter { =>
+		match SortIndicesInto(arr, SortOptions.Default(), outIdx) {
+			.Ok(_) => b.Keep(outIdx.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchSortIndicesAlloc_1024(b: ^testing.Bench) {
+	let arr = BenchBuildFloat64(1024, true)
+	b.SetBytes(1024 * 8)
+	b.Iter { =>
+		match SortIndices(arr, SortOptions.Default()) {
+			.Ok(idx) => b.Keep(idx.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchIpcStreamEncodeInto_1024(b: ^testing.Bench) {
+	let pair = BenchBuildRecordBatch(1024)
+	let schema = pair.schema
+	let batches = [pair.batch]
+	let wire = List[U8].New()
+	match EncodeStreamInto(schema, batches.AsSlice(), wire) {
+		.Ok(_) => b.SetBytes(wire.Len())
+		.Err(_) => {}
+	}
+	b.Iter { =>
+		match EncodeStreamInto(schema, batches.AsSlice(), wire) {
+			.Ok(_) => b.Keep(wire.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchIpcStreamDecode_1024(b: ^testing.Bench) {
+	let pair = BenchBuildRecordBatch(1024)
+	let schema = pair.schema
+	let batches = [pair.batch]
+	let wire = match EncodeStream(schema, batches.AsSlice()) {
+		.Ok(w) => w
+		.Err(_) => panic "bench encode failed"
+	}
+	b.SetBytes(wire.Len())
+	b.Iter { =>
+		match DecodeStream(wire.AsSlice()) {
+			.Ok(dec) => b.Keep(dec.batches.Len())
+			.Err(_) => b.Keep(0)
+		}
+	}
+}

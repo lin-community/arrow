@@ -1,0 +1,523 @@
+//! Arrow IPC framed messages, Stream codec, File codec, and RecordBatch helpers.
+
+import core.bits
+import arrow.schema {
+	ArrowError
+	DataType
+	Field
+	HasRemaining
+	IsValidUtf8
+	KeyValue
+	MAX_IPC_BATCHES
+	MAX_IPC_BODY_BYTES
+	MAX_IPC_MESSAGE_BYTES
+	MAX_IPC_ROWS_PER_BATCH
+	MAX_SCHEMA_DEPTH
+	MAX_SCHEMA_FIELDS
+	Schema
+	TimeUnit
+}
+import arrow.buffer {
+	AlignUp
+	BitCeilBytes
+	Buffer
+	BufferBuilder
+	IPC_ALIGNMENT
+	NullBitmap
+	ReadU32LEFast
+}
+import arrow.array {
+	ArrowArray
+	BinaryArray
+	BoolArray
+	Date32Array
+	Float32Array
+	Float64Array
+	Int16Array
+	Int32Array
+	Int64Array
+	Int8Array
+	ListArray
+	NullArray
+	StructArray
+	TimestampArray
+	UInt16Array
+	UInt32Array
+	UInt64Array
+	UInt8Array
+	Utf8Array
+}
+import arrow.batch { RecordBatch }
+
+// ============================================================================
+// Framed Message Serialization & Parsing
+// ============================================================================
+
+fun WriteFramedMessage(out: List[U8], msgType: U8, payload: Slice[U8], body: Slice[U8]) -> FileBlock ! ArrowError {
+	let startOff = out.Len()
+	let bodyPaddedLen = try AlignUp(body.Len(), IPC_ALIGNMENT)
+	let meta = BufferBuilder.WithCapacity(12 + payload.Len() + 8)
+	meta.AppendU16(IPC_VERSION_V5)
+	meta.AppendU8(msgType)
+	meta.AppendU8(0u8)
+	meta.AppendI64(bodyPaddedLen)
+	meta.AppendBytes(payload)
+	meta.PadToAlignment(IPC_ALIGNMENT)
+	let metaSlice = meta.AsSlice()
+	let metaLen = metaSlice.Len()
+
+	out.Reserve(8 + metaLen + bodyPaddedLen)
+	AppendU32ToList(out, IPC_CONTINUATION)
+	AppendU32ToList(out, metaLen as U32)
+	out.AppendSlice(metaSlice)
+	if body.Len() > 0 {
+		out.AppendSlice(body)
+		let pad = bodyPaddedLen - body.Len()
+		if pad > 0 {
+			AppendZerosToList(out, pad)
+		}
+	}
+	.Ok(FileBlock{
+		offset: startOff
+		metaLength: (8 + metaLen) as I32
+		bodyLength: bodyPaddedLen
+	})
+}
+
+fun WriteEosMarker(out: List[U8]) {
+	AppendU32ToList(out, IPC_CONTINUATION)
+	AppendU32ToList(out, 0u32)
+}
+
+fun WriteSchemaMessage(out: List[U8], schema: Schema) -> FileBlock ! ArrowError {
+	let payload = BufferBuilder.WithCapacity(64)
+	try WriteSchemaPayload(payload, schema)
+	let empty = Buffer.Empty()
+	WriteFramedMessage(out, MSG_SCHEMA, payload.AsSlice(), empty.AsSlice())
+}
+
+fun WriteRecordBatchMessage(out: List[U8], batch: RecordBatch) -> FileBlock ! ArrowError {
+	let cols = batch.Columns()
+	let nodes = List[FieldNode].WithCapacity(cols.Len())
+	let bufDescs = List[BufferDesc].WithCapacity(cols.Len() * 3)
+	let body = BufferBuilder.WithCapacity(EstimateBatchBodyBytes(batch))
+	var i: I64 = 0
+	for i < cols.Len() {
+		try CollectArrayBuffers(cols[i], nodes, bufDescs, body)
+		i += 1
+	}
+	body.PadToAlignment(IPC_ALIGNMENT)
+
+	let payload = BufferBuilder.WithCapacity(16 + nodes.Len() * 16 + bufDescs.Len() * 16)
+	payload.AppendI64(batch.NumRows())
+	payload.AppendU32(nodes.Len() as U32)
+	var nIdx: I64 = 0
+	for nIdx < nodes.Len() {
+		payload.AppendI64(nodes[nIdx].length)
+		payload.AppendI64(nodes[nIdx].nullCount)
+		nIdx += 1
+	}
+	payload.AppendU32(bufDescs.Len() as U32)
+	var bIdx: I64 = 0
+	for bIdx < bufDescs.Len() {
+		payload.AppendI64(bufDescs[bIdx].offset)
+		payload.AppendI64(bufDescs[bIdx].length)
+		bIdx += 1
+	}
+	WriteFramedMessage(out, MSG_RECORD_BATCH, payload.AsSlice(), body.AsSlice())
+}
+
+struct ParsedMessage {
+	isEos: Bool
+	msgType: U8
+	payload: Slice[U8]
+	body: Slice[U8]
+}
+
+fun ReadFramedMessage(var cur: ByteCursor, opts: IpcOptions) -> ParsedMessage ! ArrowError {
+	let cont = try cur.ReadU32()
+	if cont != IPC_CONTINUATION {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "invalid IPC continuation token (expected 0xFFFFFFFF)"))
+	}
+	let metaLen = try cur.ReadU32() as I64
+	if metaLen == 0 {
+		return .Ok(ParsedMessage{
+			isEos: true
+			msgType: 0u8
+			payload: cur.data[0..0]
+			body: cur.data[0..0]
+		})
+	}
+	if metaLen % IPC_ALIGNMENT != 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC metadata length is not 8-byte aligned"))
+	}
+	if metaLen < 12 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC metadata message header too short"))
+	}
+	if metaLen > opts.maxMessageBytes {
+		return .Err(ArrowError.New(.LimitExceeded, "IPC metadata length exceeds maxMessageBytes"))
+	}
+	let metaSlice = try cur.ReadSlice(metaLen)
+	var mCur = ByteCursor.New(metaSlice)
+	let ver = try mCur.ReadU16()
+	if ver != IPC_VERSION_V5 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "unsupported Arrow IPC version"))
+	}
+	let msgType = try mCur.ReadU8()
+	let flags = try mCur.ReadU8()
+	if flags != 0u8 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "unsupported Arrow IPC message flags"))
+	}
+	let bodyLen = try mCur.ReadI64()
+	if bodyLen < 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "negative IPC body length"))
+	}
+	if bodyLen % IPC_ALIGNMENT != 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC body length is not 8-byte aligned"))
+	}
+	if bodyLen > opts.maxBodyBytes {
+		return .Err(ArrowError.New(.LimitExceeded, "IPC body length exceeds maxBodyBytes"))
+	}
+	let bodySlice = try cur.ReadSlice(bodyLen)
+	let payloadSlice = metaSlice[12..metaLen]
+	.Ok(ParsedMessage{
+		isEos: false
+		msgType: msgType
+		payload: payloadSlice
+		body: bodySlice
+	})
+}
+
+fun DecodeRecordBatchMessage(schema: Schema, msg: ParsedMessage, opts: IpcOptions) -> RecordBatch ! ArrowError {
+	var cur = ByteCursor.New(msg.payload)
+	let numRows = try cur.ReadI64()
+	if numRows < 0 || numRows > opts.maxRowsPerBatch {
+		return .Err(ArrowError.New(.LimitExceeded, "IPC RecordBatch row count out of allowed range"))
+	}
+	let numNodes = try cur.ReadU32() as I64
+	if numNodes > MAX_SCHEMA_FIELDS * 8 {
+		return .Err(ArrowError.New(.LimitExceeded, "IPC RecordBatch field node count exceeds limit"))
+	}
+	let nodes = List[FieldNode].WithCapacity(numNodes)
+	var i: I64 = 0
+	for i < numNodes {
+		let len = try cur.ReadI64()
+		let nulls = try cur.ReadI64()
+		nodes.Push(FieldNode{ length: len; nullCount: nulls })
+		i += 1
+	}
+	let numBufs = try cur.ReadU32() as I64
+	if numBufs > MAX_SCHEMA_FIELDS * 16 {
+		return .Err(ArrowError.New(.LimitExceeded, "IPC RecordBatch buffer count exceeds limit"))
+	}
+	let bufs = List[BufferDesc].WithCapacity(numBufs)
+	var j: I64 = 0
+	for j < numBufs {
+		let off = try cur.ReadI64()
+		let len = try cur.ReadI64()
+		bufs.Push(BufferDesc{ offset: off; length: len })
+		j += 1
+	}
+
+	var st = DecodeState{
+		nodes: nodes
+		bufDescs: bufs
+		body: msg.body
+		nodeIdx: 0
+		bufIdx: 0
+	}
+	let cols = List[ArrowArray].WithCapacity(schema.NumFields())
+	var f: I64 = 0
+	for f < schema.NumFields() {
+		cols.Push(try DecodeArrayFromState(schema.fields[f].dataType, var st, .Some(numRows), opts))
+		f += 1
+	}
+	if st.nodeIdx != st.nodes.Len() {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC RecordBatch has trailing unused field nodes"))
+	}
+	if st.bufIdx != st.bufDescs.Len() {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC RecordBatch has trailing unused buffer descriptors"))
+	}
+	try CheckZeroPadding(cur.data[cur.pos..cur.data.Len()])
+	RecordBatch.NewWithRowCount(schema, cols, numRows)
+}
+
+fun CheckZeroPadding(pad: Slice[U8]) -> Unit ! ArrowError {
+	if pad.Len() >= IPC_ALIGNMENT {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "unexpected trailing bytes in IPC metadata payload"))
+	}
+	var i: I64 = 0
+	for i < pad.Len() {
+		if pad[i] != 0u8 {
+			return .Err(ArrowError.New(.InvalidIpcFormat, "non-zero padding byte in IPC metadata payload"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+// ============================================================================
+// Public IPC Stream Codec
+// ============================================================================
+
+/// Zero-allocation Arrow IPC Stream encoding into caller-owned `out` buffer (cleared before writing).
+pub fun EncodeStreamInto(schema: Schema, batches: Slice[RecordBatch], out: List[U8]) -> Unit ! ArrowError {
+	out.Clear()
+	var i: I64 = 0
+	for i < batches.Len() {
+		if batches[i].Schema() != schema {
+			return .Err(ArrowError.New(.SchemaMismatch, "batch schema does not match stream schema"))
+		}
+		i += 1
+	}
+	_ = try WriteSchemaMessage(out, schema)
+	var b: I64 = 0
+	for b < batches.Len() {
+		_ = try WriteRecordBatchMessage(out, batches[b])
+		b += 1
+	}
+	WriteEosMarker(out)
+	.Ok(.())
+}
+
+/// Encodes `schema` and `batches` in Arrow IPC Stream format (Schema message + RecordBatch messages + EOS marker).
+pub fun EncodeStream(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! ArrowError {
+	let result = List[U8].WithCapacity(256)
+	try EncodeStreamInto(schema, batches, result)
+	.Ok(result)
+}
+
+/// Decodes an Arrow IPC Stream using default security/resource bounds.
+pub fun DecodeStream(data: Slice[U8]) -> IpcStreamData ! ArrowError {
+	DecodeStreamWithOptions(data, IpcOptions.Default())
+}
+
+/// Decodes an Arrow IPC Stream with explicit `IpcOptions` bounds (fail-closed on truncation/corruption/trailing bytes).
+pub fun DecodeStreamWithOptions(data: Slice[U8], opts: IpcOptions) -> IpcStreamData ! ArrowError {
+	try opts.Validate()
+	var cur = ByteCursor.New(data)
+	let schemaMsg = try ReadFramedMessage(var cur, opts)
+	if schemaMsg.isEos || schemaMsg.msgType != MSG_SCHEMA {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC stream must begin with a Schema message"))
+	}
+	if schemaMsg.body.Len() != 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC Schema message must have zero body length"))
+	}
+	var sCur = ByteCursor.New(schemaMsg.payload)
+	let schema = try ReadSchemaPayload(var sCur, opts.maxSchemaDepth)
+	try CheckZeroPadding(sCur.data[sCur.pos..sCur.data.Len()])
+
+	let batches = List[RecordBatch].New()
+	var sawEos = false
+	for cur.Remaining() > 0 {
+		let msg = try ReadFramedMessage(var cur, opts)
+		if msg.isEos {
+			sawEos = true
+			break
+		}
+		if msg.msgType != MSG_RECORD_BATCH {
+			return .Err(ArrowError.New(.InvalidIpcFormat, "unexpected IPC message type in stream"))
+		}
+		if batches.Len() >= opts.maxBatches {
+			return .Err(ArrowError.New(.LimitExceeded, "IPC stream batch count exceeds maxBatches"))
+		}
+		let batch = try DecodeRecordBatchMessage(schema, msg, opts)
+		batches.Push(batch)
+	}
+	if !sawEos {
+		return .Err(ArrowError.New(.UnexpectedEof, "IPC stream missing EOS marker"))
+	}
+	if cur.Remaining() != 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "unexpected trailing bytes after IPC stream EOS"))
+	}
+	.Ok(IpcStreamData{ schema: schema; batches: batches })
+}
+
+// ============================================================================
+// Public IPC File Codec (`"ARROW1"` Header + Stream + Footer + `"ARROW1"`)
+// ============================================================================
+
+fun MagicMatches(slice: Slice[U8]) -> Bool {
+	if slice.Len() != 6 {
+		return false
+	}
+	var i: I64 = 0
+	for i < 6 {
+		if slice[i] != IPC_MAGIC[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Zero-allocation Arrow IPC File encoding into caller-owned `out` buffer (cleared before writing).
+pub fun EncodeFileInto(schema: Schema, batches: Slice[RecordBatch], out: List[U8]) -> Unit ! ArrowError {
+	out.Clear()
+	var i: I64 = 0
+	for i < batches.Len() {
+		if batches[i].Schema() != schema {
+			return .Err(ArrowError.New(.SchemaMismatch, "batch schema does not match file schema"))
+		}
+		i += 1
+	}
+	// 8-byte aligned header magic: "ARROW1\0\0"
+	out.AppendSlice(IPC_MAGIC)
+	AppendZerosToList(out, 2)
+
+	_ = try WriteSchemaMessage(out, schema)
+	let blocks = List[FileBlock].WithCapacity(batches.Len())
+	var b: I64 = 0
+	for b < batches.Len() {
+		blocks.Push(try WriteRecordBatchMessage(out, batches[b]))
+		b += 1
+	}
+	WriteEosMarker(out)
+
+	// Footer payload: version + schema + block index table.
+	let footer = BufferBuilder.WithCapacity(64 + blocks.Len() * 20)
+	footer.AppendU16(IPC_VERSION_V5)
+	try WriteSchemaPayload(footer, schema)
+	footer.AppendU32(blocks.Len() as U32)
+	var k: I64 = 0
+	for k < blocks.Len() {
+		footer.AppendI64(blocks[k].offset)
+		footer.AppendI32(blocks[k].metaLength)
+		footer.AppendI64(blocks[k].bodyLength)
+		k += 1
+	}
+	let footerSlice = footer.AsSlice()
+	out.Reserve(footerSlice.Len() + 10)
+	out.AppendSlice(footerSlice)
+	AppendU32ToList(out, footerSlice.Len() as I32 as U32)
+	out.AppendSlice(IPC_MAGIC)
+	.Ok(.())
+}
+
+/// Encodes `schema` and `batches` in Arrow IPC File format (`"ARROW1"` header, aligned messages, footer, `"ARROW1"` trailer).
+pub fun EncodeFile(schema: Schema, batches: Slice[RecordBatch]) -> List[U8] ! ArrowError {
+	let result = List[U8].WithCapacity(256)
+	try EncodeFileInto(schema, batches, result)
+	.Ok(result)
+}
+
+/// Decodes an Arrow IPC File using default security/resource bounds.
+pub fun DecodeFile(data: Slice[U8]) -> IpcStreamData ! ArrowError {
+	DecodeFileWithOptions(data, IpcOptions.Default())
+}
+
+/// Decodes an Arrow IPC File with explicit `IpcOptions` bounds, validating header/trailer magic, footer, and every block.
+pub fun DecodeFileWithOptions(data: Slice[U8], opts: IpcOptions) -> IpcStreamData ! ArrowError {
+	try opts.Validate()
+	// Minimum size: 8-byte header + 4-byte footerLen + 6-byte trailing magic = 18 bytes.
+	if data.Len() < 18 {
+		return .Err(ArrowError.New(.UnexpectedEof, "IPC file shorter than minimum header+trailer size"))
+	}
+	if !MagicMatches(data[0..6]) {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "invalid Arrow IPC file header magic"))
+	}
+	if data[6] != 0u8 || data[7] != 0u8 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "non-zero padding after Arrow IPC header magic"))
+	}
+	let totalLen = data.Len()
+	if !MagicMatches(data[totalLen - 6..totalLen]) {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "invalid Arrow IPC file trailer magic"))
+	}
+	let footerLen = match bits.ReadU32LE(data, totalLen - 10) {
+		.Some(v) => v as I32 as I64
+		.None => return .Err(ArrowError.New(.UnexpectedEof, "failed to read IPC footer length"))
+	}
+	if footerLen <= 0 || footerLen > opts.maxMessageBytes {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC file footer length invalid or exceeds limit"))
+	}
+	let footerEnd = totalLen - 10
+	if footerLen > footerEnd - 8 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC file footer extends past header boundary"))
+	}
+	let footerStart = footerEnd - footerLen
+	var fCur = ByteCursor.New(data[footerStart..footerEnd])
+	let ver = try fCur.ReadU16()
+	if ver != IPC_VERSION_V5 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "unsupported Arrow IPC file footer version"))
+	}
+	let footerSchema = try ReadSchemaPayload(var fCur, opts.maxSchemaDepth)
+	let numBlocks = try fCur.ReadU32() as I64
+	if numBlocks > opts.maxBatches {
+		return .Err(ArrowError.New(.LimitExceeded, "IPC file block count exceeds maxBatches"))
+	}
+	let blocks = List[FileBlock].WithCapacity(numBlocks)
+	var i: I64 = 0
+	for i < numBlocks {
+		let off = try fCur.ReadI64()
+		let metaLen = try fCur.ReadI32()
+		let bodyLen = try fCur.ReadI64()
+		if off < 8 || metaLen <= 8 || bodyLen < 0 || off % IPC_ALIGNMENT != 0 || bodyLen % IPC_ALIGNMENT != 0 {
+			return .Err(ArrowError.New(.InvalidIpcFormat, "invalid IPC file block offset or alignment"))
+		}
+		let metaI64 = metaLen as I64
+		if !HasRemaining(footerStart, off, metaI64) || !HasRemaining(footerStart, off + metaI64, bodyLen) {
+			return .Err(ArrowError.New(.InvalidIpcFormat, "IPC file block extends past footer start"))
+		}
+		blocks.Push(FileBlock{ offset: off; metaLength: metaLen; bodyLength: bodyLen })
+		i += 1
+	}
+	if fCur.Remaining() != 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "unexpected trailing bytes in IPC file footer"))
+	}
+
+	// Verify leading Schema message in body matches footer schema.
+	var sCur = ByteCursor.New(data[8..footerStart])
+	let schemaMsg = try ReadFramedMessage(var sCur, opts)
+	if schemaMsg.isEos || schemaMsg.msgType != MSG_SCHEMA || schemaMsg.body.Len() != 0 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "IPC file missing valid Schema message after header"))
+	}
+	var spCur = ByteCursor.New(schemaMsg.payload)
+	let streamSchema = try ReadSchemaPayload(var spCur, opts.maxSchemaDepth)
+	try CheckZeroPadding(spCur.data[spCur.pos..spCur.data.Len()])
+	if streamSchema != footerSchema {
+		return .Err(ArrowError.New(.SchemaMismatch, "IPC file stream schema disagrees with footer schema"))
+	}
+
+	// Decode each RecordBatch directly via its indexed block offset.
+	let batches = List[RecordBatch].WithCapacity(numBlocks)
+	var k: I64 = 0
+	for k < blocks.Len() {
+		let blk = blocks[k]
+		let endPos = blk.offset + blk.metaLength as I64 + blk.bodyLength
+		var bCur = ByteCursor.New(data[blk.offset..endPos])
+		let msg = try ReadFramedMessage(var bCur, opts)
+		if msg.isEos || msg.msgType != MSG_RECORD_BATCH {
+			return .Err(ArrowError.New(.InvalidIpcFormat, "IPC file block does not contain a RecordBatch"))
+		}
+		if msg.body.Len() != blk.bodyLength || bCur.Remaining() != 0 {
+			return .Err(ArrowError.New(.InvalidIpcFormat, "IPC file block lengths disagree with message header"))
+		}
+		batches.Push(try DecodeRecordBatchMessage(footerSchema, msg, opts))
+		k += 1
+	}
+
+	.Ok(IpcStreamData{ schema: footerSchema; batches: batches })
+}
+
+/// Convenience helper: encodes a single `RecordBatch` into caller-owned `out` buffer.
+pub fun EncodeRecordBatchInto(batch: RecordBatch, out: List[U8]) -> Unit ! ArrowError {
+	let list = List[RecordBatch].WithCapacity(1)
+	list.Push(batch)
+	EncodeStreamInto(batch.Schema(), list.AsSlice(), out)
+}
+
+/// Convenience helper: encodes a single `RecordBatch` as a self-contained Arrow IPC stream.
+pub fun EncodeRecordBatch(batch: RecordBatch) -> List[U8] ! ArrowError {
+	let list = List[RecordBatch].WithCapacity(1)
+	list.Push(batch)
+	EncodeStream(batch.Schema(), list.AsSlice())
+}
+
+/// Convenience helper: decodes a single `RecordBatch` from a self-contained Arrow IPC stream.
+pub fun DecodeRecordBatch(data: Slice[U8]) -> RecordBatch ! ArrowError {
+	let decoded = try DecodeStream(data)
+	if decoded.batches.Len() != 1 {
+		return .Err(ArrowError.New(.InvalidIpcFormat, "expected exactly 1 RecordBatch in IPC stream"))
+	}
+	.Ok(decoded.batches[0])
+}

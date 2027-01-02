@@ -1,0 +1,414 @@
+//! Comparison kernels (elementwise and scalar) and Kleene boolean logic (`And`, `Or`, `Not`).
+
+import arrow.schema { ArrowError; DataType }
+import arrow.buffer { NullBitmapBuilder }
+import arrow.array {
+	ArrowArray
+	BinaryBuilder
+	BoolArray
+	BoolBuilder
+	Date32Array
+	Float32Array
+	Float64Array
+	Int16Array
+	Int32Array
+	Int64Array
+	Int8Array
+	ListBuilder
+	NullArray
+	StructArray
+	TimestampArray
+	UInt16Array
+	UInt32Array
+	UInt64Array
+	UInt8Array
+	Utf8Array
+	Utf8Builder
+}
+import arrow.batch { RecordBatch }
+
+// ============================================================================
+// Comparison Kernels (Null-Propagating Elementwise & Scalar)
+// ============================================================================
+
+fun EvalOrd(ord: Ordering, op: CompareOp) -> Bool {
+	match op {
+		.Eq => ord == .Equal
+		.Neq => ord != .Equal
+		.Lt => ord == .Less
+		.Gt => ord == .Greater
+		.Le => ord == .Less || ord == .Equal
+		.Ge => ord == .Greater || ord == .Equal
+	}
+}
+
+fun CompareBytes(a: Slice[U8], b: Slice[U8]) -> Ordering {
+	let minLen = if a.Len() < b.Len() { a.Len() } else { b.Len() }
+	var i: I64 = 0
+	for i < minLen {
+		if a[i] < b[i] {
+			return .Less
+		}
+		if a[i] > b[i] {
+			return .Greater
+		}
+		i += 1
+	}
+	if a.Len() < b.Len() {
+		.Less
+	} else if a.Len() > b.Len() {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun CompareF64Op(a: F64, b: F64, op: CompareOp) -> Bool {
+	match op {
+		.Eq => a == b
+		.Neq => a != b
+		.Lt => a < b
+		.Gt => a > b
+		.Le => a <= b
+		.Ge => a >= b
+	}
+}
+
+fun CompareF32Op(a: F32, b: F32, op: CompareOp) -> Bool {
+	match op {
+		.Eq => a == b
+		.Neq => a != b
+		.Lt => a < b
+		.Gt => a > b
+		.Le => a <= b
+		.Ge => a >= b
+	}
+}
+
+fun CompareBoolOrd(a: Bool, b: Bool) -> Ordering {
+	if a == b {
+		.Equal
+	} else if !a && b {
+		.Less
+	} else {
+		.Greater
+	}
+}
+
+/// Elementwise comparison (`Eq`/`Neq`/`Lt`/`Gt`/`Le`/`Ge`) returning a `BoolArray` with null propagation.
+pub fun Compare(left: ArrowArray, right: ArrowArray, op: CompareOp) -> BoolArray ! ArrowError {
+	if left.Len() != right.Len() {
+		return .Err(ArrowError.New(.InvalidArgument, "Compare input arrays must have equal length"))
+	}
+	if left.DataType() != right.DataType() {
+		return .Err(ArrowError.New(.TypeMismatch, "Compare input arrays must have identical DataType"))
+	}
+	let n = left.Len()
+	var out = BoolBuilder.WithCapacity(n)
+	match left {
+		.Boolean(la) => match right {
+			.Boolean(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(CompareBoolOrd(va, vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Int8(la) => match right {
+			.Int8(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Int16(la) => match right {
+			.Int16(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Int32(la) => match right {
+			.Int32(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Int64(la) => match right {
+			.Int64(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.UInt8(la) => match right {
+			.UInt8(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.UInt16(la) => match right {
+			.UInt16(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.UInt32(la) => match right {
+			.UInt32(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.UInt64(la) => match right {
+			.UInt64(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Float32(la) => match right {
+			.Float32(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(CompareF32Op(va, vb, op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Float64(la) => match right {
+			.Float64(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(CompareF64Op(va, vb, op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Date32(la) => match right {
+			.Date32(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Timestamp(la) => match right {
+			.Timestamp(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(va.Cmp(vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Utf8(la) => match right {
+			.Utf8(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.ValueBytes(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.ValueBytes(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(CompareBytes(va, vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		.Binary(la) => match right {
+			.Binary(ra) => {
+				var i: I64 = 0
+				for i < n {
+					match la.Value(i) {
+						.None => out.AppendNull()
+						.Some(va) => match ra.Value(i) {
+							.None => out.AppendNull()
+							.Some(vb) => out.Append(EvalOrd(CompareBytes(va, vb), op))
+						}
+					}
+					i += 1
+				}
+			}
+			_ => return .Err(ArrowError.New(.TypeMismatch, "Compare type mismatch"))
+		}
+		_ => return .Err(ArrowError.New(.Unsupported, "Compare is not supported for this DataType"))
+	}
+	.Ok(out.Finish())
+}
+
+pub fun CompareInt64Scalar(array: Int64Array, op: CompareOp, scalar: I64) -> BoolArray {
+	CompareI64ScalarFast(array, op, scalar)
+}
+
+pub fun CompareFloat64Scalar(array: Float64Array, op: CompareOp, scalar: F64) -> BoolArray {
+	CompareF64ScalarFast(array, op, scalar)
+}
+
+pub fun CompareUtf8Scalar(array: Utf8Array, op: CompareOp, scalar: String) -> BoolArray {
+	let n = array.Len()
+	let sBytes = scalar.Bytes()
+	var out = BoolBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		match array.ValueBytes(i) {
+			.None => out.AppendNull()
+			.Some(v) => out.Append(EvalOrd(CompareBytes(v, sBytes), op))
+		}
+		i += 1
+	}
+	out.Finish()
+}
+
+pub fun CompareBoolScalar(array: BoolArray, op: CompareOp, scalar: Bool) -> BoolArray {
+	let n = array.Len()
+	var out = BoolBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		match array.Value(i) {
+			.None => out.AppendNull()
+			.Some(v) => out.Append(EvalOrd(CompareBoolOrd(v, scalar), op))
+		}
+		i += 1
+	}
+	out.Finish()
+}
+
+// ============================================================================
+// Kleene Boolean Logic Kernels (`And`, `Or`, `Not`)
+// ============================================================================
+
+/// Kleene logical AND (`false AND null => false`, `true AND null => null`).
+pub fun And(left: BoolArray, right: BoolArray) -> BoolArray ! ArrowError {
+	if left.Len() != right.Len() {
+		return .Err(ArrowError.New(.InvalidArgument, "And input arrays must have equal length"))
+	}
+	KleeneBinOpFast(left, right, false)
+}
+
+/// Kleene logical OR (`true OR null => true`, `false OR null => null`).
+pub fun Or(left: BoolArray, right: BoolArray) -> BoolArray ! ArrowError {
+	if left.Len() != right.Len() {
+		return .Err(ArrowError.New(.InvalidArgument, "Or input arrays must have equal length"))
+	}
+	KleeneBinOpFast(left, right, true)
+}
+
+/// Null-preserving logical NOT.
+pub fun Not(array: BoolArray) -> BoolArray {
+	NotFast(array)
+}

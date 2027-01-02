@@ -1,0 +1,388 @@
+//! Unsigned integer (`UInt8`..`UInt64`) Apache Arrow arrays.
+
+import arrow.schema { ArrowError; DataType }
+import arrow.buffer { Buffer; NullBitmap }
+
+// ============================================================================
+// Unsigned Integer Arrays: UInt8, UInt16, UInt32, UInt64
+// ============================================================================
+
+pub struct UInt8Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt8Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt8Array ! ArrowError {
+		try ValidateFixedValues(values, len, 1)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len)
+		.Ok(UInt8Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt8
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U8 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU8(index)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U8 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU8(index)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt8Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset, length)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt8Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt8Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct UInt16Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt16Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt16Array ! ArrowError {
+		try ValidateFixedValues(values, len, 2)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 2)
+		.Ok(UInt16Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt16
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U16 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU16(index * 2)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U16 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU16(index * 2)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt16Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 2, length * 2)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt16Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt16Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct UInt32Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt32Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt32Array ! ArrowError {
+		try ValidateFixedValues(values, len, 4)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 4)
+		.Ok(UInt32Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt32
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U32 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU32(index * 4)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U32 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU32(index * 4)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt32Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 4, length * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt32Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt32Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct UInt64Array {
+	values: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def UInt64Array {
+	pub fun New(values: Buffer, len: I64, validity: ?NullBitmap) -> UInt64Array ! ArrowError {
+		try ValidateFixedValues(values, len, 8)
+		try ValidateValidity(validity, len)
+		let view = try values.Slice(0, len * 8)
+		.Ok(UInt64Array{ values: view; len: len; validity: NormalizeValidity(validity) })
+	}
+
+	pub fun DataType(self) -> DataType {
+		.UInt64
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun ValuesBuffer(self) -> Buffer {
+		self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Value(self, index: I64) -> ?U64 {
+		if !self.IsValid(index) {
+			return .None
+		}
+		self.values.GetU64(index * 8)
+	}
+
+	pub fun RawValue(self, index: I64) -> ?U64 {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		self.values.GetU64(index * 8)
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> UInt64Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let vals = try self.values.Slice(offset * 8, length * 8)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(UInt64Array{ values: vals; len: length; validity: val })
+	}
+
+	pub fun Equals(self, other: UInt64Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			let a = self.Value(i)
+			let b = other.Value(i)
+			match a {
+				.None => match b {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(va) => match b {
+					.None => return false
+					.Some(vb) => {
+						if va != vb {
+							return false
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}

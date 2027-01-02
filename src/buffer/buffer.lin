@@ -1,5 +1,5 @@
-//! Columnar 64-byte-aligned-friendly `Buffer`, `BufferBuilder`, and LSB-first `NullBitmap`
-//! with O(1) zero-copy slicing and bit-offset views.
+//! Columnar 64-byte-aligned-friendly `Buffer`, `BufferBuilder`, and SIMD byte helpers
+//! with O(1) zero-copy slicing.
 
 import core.bits
 import core.simd
@@ -319,35 +319,38 @@ def BufferBuilder {
 		self.data.Push(v as U8)
 	}
 
+	@Inline
 	pub fun AppendU16(self, v: U16) {
-		self.data.Push((v & 0xFFu16) as U8)
-		self.data.Push(((v >> 8u16) & 0xFFu16) as U8)
+		let tmp: Array[U8, 2] = [(v & 0xFFu16) as U8, ((v >> 8u16) & 0xFFu16) as U8]
+		self.data.AppendSlice(tmp.AsSlice())
 	}
 
 	pub fun AppendI16(self, v: I16) {
 		self.AppendU16(v as U16)
 	}
 
+	@Inline
 	pub fun AppendU32(self, v: U32) {
-		self.data.Push((v & 0xFFu32) as U8)
-		self.data.Push(((v >> 8u32) & 0xFFu32) as U8)
-		self.data.Push(((v >> 16u32) & 0xFFu32) as U8)
-		self.data.Push(((v >> 24u32) & 0xFFu32) as U8)
+		let tmp: Array[U8, 4] = [
+			(v & 0xFFu32) as U8, ((v >> 8u32) & 0xFFu32) as U8, ((v >> 16u32) & 0xFFu32) as U8,
+			((v >> 24u32) & 0xFFu32) as U8,
+		]
+		self.data.AppendSlice(tmp.AsSlice())
 	}
 
 	pub fun AppendI32(self, v: I32) {
 		self.AppendU32(v as U32)
 	}
 
+	@Inline
 	pub fun AppendU64(self, v: U64) {
-		self.data.Push((v & 0xFFu64) as U8)
-		self.data.Push(((v >> 8u64) & 0xFFu64) as U8)
-		self.data.Push(((v >> 16u64) & 0xFFu64) as U8)
-		self.data.Push(((v >> 24u64) & 0xFFu64) as U8)
-		self.data.Push(((v >> 32u64) & 0xFFu64) as U8)
-		self.data.Push(((v >> 40u64) & 0xFFu64) as U8)
-		self.data.Push(((v >> 48u64) & 0xFFu64) as U8)
-		self.data.Push(((v >> 56u64) & 0xFFu64) as U8)
+		let tmp: Array[U8, 8] = [
+			(v & 0xFFu64) as U8, ((v >> 8u64) & 0xFFu64) as U8, ((v >> 16u64) & 0xFFu64) as U8,
+			((v >> 24u64) & 0xFFu64) as U8, ((v >> 32u64) & 0xFFu64) as U8,
+			((v >> 40u64) & 0xFFu64) as U8, ((v >> 48u64) & 0xFFu64) as U8,
+			((v >> 56u64) & 0xFFu64) as U8,
+		]
+		self.data.AppendSlice(tmp.AsSlice())
 	}
 
 	pub fun AppendI64(self, v: I64) {
@@ -408,373 +411,5 @@ def BufferBuilder {
 		backing.AppendSlice(self.data.AsSlice())
 		AppendZeroBytes(backing, pad)
 		Buffer{ backing: backing; offset: 0; len: logicalLen }
-	}
-}
-
-/// Counts set (`1`) bits in `buf` over the LSB-first bit range `[bitOffset .. bitOffset + len)`.
-pub fun CountSetBits(buf: Buffer, bitOffset: I64, len: I64) -> I64 {
-	if len <= 0 {
-		return 0
-	}
-	let raw = buf.AsSlice()
-	var valid: I64 = 0
-	var pos = bitOffset
-	let end = bitOffset + len
-
-	// Leading unaligned bits until byte boundary.
-	let leadBits = pos & 7
-	if leadBits != 0 {
-		let take = if end - pos < 8 - leadBits {
-			end - pos
-		} else {
-			8 - leadBits
-		}
-		let mask: U8 = (((1u32 << (take as U32)) - 1u32) << (leadBits as U32)) as U8
-		let byteVal = raw[pos >> 3] & mask
-		valid += bits.CountOnes64(byteVal as U64)
-		pos += take
-	}
-
-	// Bulk 64-bit word popcount on byte-aligned full 8-byte chunks.
-	for end - pos >= 64 {
-		let byteIdx = pos >> 3
-		valid += bits.CountOnes64(ReadU64LEFast(raw, byteIdx))
-		pos += 64
-	}
-
-	// Remaining full bytes.
-	for end - pos >= 8 {
-		valid += bits.CountOnes64(raw[pos >> 3] as U64)
-		pos += 8
-	}
-
-	// Trailing partial bits.
-	let tail = end - pos
-	if tail > 0 {
-		let mask: U8 = ((1u32 << (tail as U32)) - 1u32) as U8
-		let byteVal = raw[pos >> 3] & mask
-		valid += bits.CountOnes64(byteVal as U64)
-	}
-	valid
-}
-
-/// Reads a single LSB-first bit at `bitIndex` from `buf`, returning `false` if out of range.
-pub fun GetBit(buf: Buffer, bitIndex: I64) -> Bool {
-	if bitIndex < 0 {
-		return false
-	}
-	let byteIdx = bitIndex >> 3
-	match buf.ByteAt(byteIdx) {
-		.Some(b) => ((b >> ((bitIndex & 7) as U8)) & 1u8) != 0u8
-		.None => false
-	}
-}
-
-/// Apache Arrow LSB-first validity bitmap (`1` = valid, `0` = null) with O(1) zero-copy slicing.
-pub struct NullBitmap {
-	buffer: Buffer
-	bitOffset: I64
-	len: I64
-	nullCount: I64
-}
-
-def NullBitmap: Eq {
-	pub fun Eq(self, other: NullBitmap) -> Bool {
-		self.Equals(other)
-	}
-}
-
-def NullBitmap {
-	/// Constructs a validated `NullBitmap` over `[bitOffset .. bitOffset + len)` in `buffer`.
-	pub fun New(buffer: Buffer, bitOffset: I64, len: I64) -> NullBitmap ! ArrowError {
-		if bitOffset < 0 || len < 0 {
-			return .Err(ArrowError.New(.InvalidArgument, "bitmap bitOffset and len must be non-negative"))
-		}
-		if bitOffset > I64_MAX - len {
-			return .Err(ArrowError.New(.Overflow, "bitmap bit range overflow"))
-		}
-		let neededBytes = BitCeilBytes(bitOffset + len)
-		if neededBytes > buffer.Len() {
-			return .Err(ArrowError.New(.OutOfBounds, "bitmap buffer too short for bit range"))
-		}
-		let validCount = CountSetBits(buffer, bitOffset, len)
-		.Ok(NullBitmap{
-			buffer: buffer
-			bitOffset: bitOffset
-			len: len
-			nullCount: len - validCount
-		})
-	}
-
-	/// Creates a `NullBitmap` of `len` bits where every slot is valid (`1`).
-	pub fun AllValid(len: I64) -> NullBitmap {
-		let n = if len < 0 { 0 } else { len }
-		let numBytes = BitCeilBytes(n)
-		let b = BufferBuilder.WithCapacity(numBytes)
-		AppendOnesBytes(b.data, numBytes)
-		NullBitmap{
-			buffer: b.Finish()
-			bitOffset: 0
-			len: n
-			nullCount: 0
-		}
-	}
-
-	/// Creates a `NullBitmap` of `len` bits where every slot is null (`0`).
-	pub fun AllNull(len: I64) -> NullBitmap {
-		let n = if len < 0 { 0 } else { len }
-		let numBytes = BitCeilBytes(n)
-		let b = BufferBuilder.WithCapacity(numBytes)
-		b.AppendZeros(numBytes)
-		NullBitmap{
-			buffer: b.Finish()
-			bitOffset: 0
-			len: n
-			nullCount: n
-		}
-	}
-
-	pub fun Len(self) -> I64 {
-		self.len
-	}
-
-	pub fun BitOffset(self) -> I64 {
-		self.bitOffset
-	}
-
-	pub fun Buffer(self) -> Buffer {
-		self.buffer
-	}
-
-	/// Returns `true` if logical element `index` is valid (non-null). Returns `false` if out of bounds.
-	pub fun IsValid(self, index: I64) -> Bool {
-		if index < 0 || index >= self.len {
-			return false
-		}
-		GetBit(self.buffer, self.bitOffset + index)
-	}
-
-	/// Returns `true` if logical element `index` is null. Returns `true` if out of bounds.
-	pub fun IsNull(self, index: I64) -> Bool {
-		!self.IsValid(index)
-	}
-
-	/// Number of null (`0`) bits in this bitmap view (O(1)).
-	pub fun NullCount(self) -> I64 {
-		self.nullCount
-	}
-
-	/// Number of valid (`1`) bits in this bitmap view (O(1)).
-	pub fun ValidCount(self) -> I64 {
-		self.len - self.nullCount
-	}
-
-	/// Zero-copy slice of `[offset .. offset + length)` adjusting `bitOffset`.
-	pub fun Slice(self, offset: I64, length: I64) -> NullBitmap ! ArrowError {
-		if offset < 0 || length < 0 || offset > self.len || length > self.len - offset {
-			return .Err(ArrowError.New(.OutOfBounds, "bitmap slice out of bounds"))
-		}
-		let newBitOffset = self.bitOffset + offset
-		let validCount = CountSetBits(self.buffer, newBitOffset, length)
-		.Ok(NullBitmap{
-			buffer: self.buffer
-			bitOffset: newBitOffset
-			len: length
-			nullCount: length - validCount
-		})
-	}
-
-	/// Repacks this bitmap view to start at bit offset `0` (64-byte-padded), preserving all logical bits.
-	pub fun PackAligned(self) -> Buffer {
-		if self.len == 0 {
-			return Buffer.Empty()
-		}
-		let numBytes = BitCeilBytes(self.len)
-		if (self.bitOffset & 7) == 0 {
-			let startByte = self.bitOffset >> 3
-			let raw = self.buffer.AsSlice()[startByte..startByte + numBytes]
-			let out = BufferBuilder.WithCapacity(numBytes)
-			out.AppendBytes(raw)
-			// Mask off any trailing unused bits in the final byte for deterministic encoding.
-			let remBits = self.len & 7
-			if remBits != 0 && numBytes > 0 {
-				let mask: U8 = ((1u32 << (remBits as U32)) - 1u32) as U8
-				out.data[numBytes - 1] = out.data[numBytes - 1] & mask
-			}
-			return out.Finish()
-		}
-		let out = BufferBuilder.WithCapacity(numBytes)
-		let raw = self.buffer.AsSlice()
-		let rawLen = raw.Len()
-		let shift = (self.bitOffset & 7) as U64
-		let invShift = 64u64 - shift
-		let invShift8 = (8u64 - shift) as U8
-		let shift8 = shift as U8
-		var startByte = self.bitOffset >> 3
-		var outBytes: I64 = 0
-		// 64-bit word shift-stitching for unaligned bit offsets (8 bytes/iter).
-		for numBytes - outBytes >= 8 && rawLen - startByte >= 9 {
-			let lo = ReadU64LEFast(raw, startByte)
-			let hi = raw[startByte + 8] as U64
-			let word = (lo >> shift) | (hi << invShift)
-			out.AppendU64(word)
-			startByte += 8
-			outBytes += 8
-		}
-		for outBytes < numBytes {
-			let b0 = raw[startByte]
-			let b1 = if startByte + 1 < rawLen {
-				raw[startByte + 1]
-			} else {
-				0u8
-			}
-			var acc = (b0 >> shift8) | (b1 << invShift8)
-			if outBytes == numBytes - 1 {
-				let remBits = self.len & 7
-				if remBits != 0 {
-					let mask: U8 = ((1u32 << (remBits as U32)) - 1u32) as U8
-					acc = acc & mask
-				}
-			}
-			out.AppendU8(acc)
-			startByte += 1
-			outBytes += 1
-		}
-		// Ensure trailing bits past `self.len` are masked off when bulk loop hit the exact last byte.
-		let remBits = self.len & 7
-		if remBits != 0 && numBytes > 0 {
-			let mask: U8 = ((1u32 << (remBits as U32)) - 1u32) as U8
-			out.data[numBytes - 1] = out.data[numBytes - 1] & mask
-		}
-		out.Finish()
-	}
-
-	/// Logical bit-by-bit equality independent of `bitOffset`.
-	pub fun Equals(self, other: NullBitmap) -> Bool {
-		if self.len != other.len || self.nullCount != other.nullCount {
-			return false
-		}
-		if self.len == 0 {
-			return true
-		}
-		if (self.bitOffset & 7) == 0 && (other.bitOffset & 7) == 0 {
-			let fullBytes = self.len >> 3
-			let sOff = self.bitOffset >> 3
-			let oOff = other.bitOffset >> 3
-			let a = self.buffer.AsSlice()
-			let b = other.buffer.AsSlice()
-			if fullBytes > 0 && !BytesEqualSimd(a[sOff..sOff + fullBytes], b[oOff..oOff + fullBytes]) {
-				return false
-			}
-			let rem = self.len & 7
-			if rem != 0 {
-				let mask: U8 = ((1u32 << (rem as U32)) - 1u32) as U8
-				if (a[sOff + fullBytes] & mask) != (b[oOff + fullBytes] & mask) {
-					return false
-				}
-			}
-			return true
-		}
-		var i: I64 = 0
-		for i < self.len {
-			if self.IsValid(i) != other.IsValid(i) {
-				return false
-			}
-			i += 1
-		}
-		true
-	}
-}
-
-/// Mutable LSB-first validity bitmap builder.
-pub struct NullBitmapBuilder {
-	bytes: List[U8]
-	len: I64
-	nullCount: I64
-}
-
-def NullBitmapBuilder {
-	pub fun New() -> NullBitmapBuilder {
-		NullBitmapBuilder{ bytes: []; len: 0; nullCount: 0 }
-	}
-
-	pub fun WithCapacity(numBits: I64) -> NullBitmapBuilder {
-		let capBytes = BitCeilBytes(numBits)
-		NullBitmapBuilder{ bytes: List[U8].WithCapacity(capBytes); len: 0; nullCount: 0 }
-	}
-
-	pub fun Len(self) -> I64 {
-		self.len
-	}
-
-	pub fun NullCount(self) -> I64 {
-		self.nullCount
-	}
-
-	pub fun Append(var self, valid: Bool) {
-		let bitIdx = self.len & 7
-		if bitIdx == 0 {
-			self.bytes.Push(0u8)
-		}
-		if valid {
-			let byteIdx = self.len >> 3
-			self.bytes[byteIdx] = self.bytes[byteIdx] | (1u8 << (bitIdx as U8))
-		} else {
-			self.nullCount += 1
-		}
-		self.len += 1
-	}
-
-	pub fun AppendValid(var self) {
-		self.Append(true)
-	}
-
-	pub fun AppendNull(var self) {
-		self.Append(false)
-	}
-
-	pub fun AppendN(var self, count: I64, valid: Bool) {
-		if count <= 0 {
-			return
-		}
-		var rem = count
-		for rem > 0 && (self.len & 7) != 0 {
-			self.Append(valid)
-			rem -= 1
-		}
-		let fullBytes = rem >> 3
-		if fullBytes > 0 {
-			if valid {
-				AppendOnesBytes(self.bytes, fullBytes)
-			} else {
-				AppendZeroBytes(self.bytes, fullBytes)
-				self.nullCount += fullBytes * 8
-			}
-			self.len += fullBytes * 8
-			rem -= fullBytes * 8
-		}
-		for rem > 0 {
-			self.Append(valid)
-			rem -= 1
-		}
-	}
-
-	/// Finalizes into `.None` if there are zero nulls, or `.Some(NullBitmap)` otherwise.
-	pub fun Finish(self) -> ?NullBitmap {
-		if self.nullCount == 0 {
-			return .None
-		}
-		.Some(self.FinishAlways())
-	}
-
-	/// Always materializes a `NullBitmap` even if `nullCount == 0`.
-	pub fun FinishAlways(self) -> NullBitmap {
-		let buf = Buffer.FromBytes(self.bytes.AsSlice())
-		NullBitmap{
-			buffer: buf
-			bitOffset: 0
-			len: self.len
-			nullCount: self.nullCount
-		}
 	}
 }

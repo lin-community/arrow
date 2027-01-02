@@ -1,0 +1,240 @@
+//! Pure-safe byte-packed scalar comparison fast kernels (`CompareFloat64Scalar`, `CompareInt64Scalar`).
+
+import arrow.buffer { BitCeilBytes; Buffer; BufferBuilder; ReadU64LEFast }
+import arrow.array { BoolArray; Float64Array }
+
+// ============================================================================
+// Byte-Packed Scalar Comparisons (`CompareFloat64Scalar`, `CompareInt64Scalar`)
+// ============================================================================
+
+fun CompareF64ScalarFast(array: Float64Array, op: CompareOp, scalar: F64) -> BoolArray {
+	let n = array.Len()
+	if n == 0 {
+		return match BoolArray.New(Buffer.Empty(), 0, 0, .None) {
+			.Ok(a) => a
+			.Err(_) => panic "unreachable"
+		}
+	}
+	let raw = array.ValuesBuffer().AsSlice()
+	let numBytes = BitCeilBytes(n)
+	let outVals = BufferBuilder.WithCapacity(numBytes)
+	let fullBytes = n >> 3
+	var bIdx: I64 = 0
+	match op {
+		.Gt => {
+			for bIdx < fullBytes {
+				let base = (bIdx << 3) * 8
+				_ = raw[base + 63]
+				var bits8: U8 = 0u8
+				if F64.FromBits(ReadU64LEFast(raw, base)) > scalar {
+					bits8 = bits8 | 1u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 8)) > scalar {
+					bits8 = bits8 | 2u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 16)) > scalar {
+					bits8 = bits8 | 4u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 24)) > scalar {
+					bits8 = bits8 | 8u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 32)) > scalar {
+					bits8 = bits8 | 16u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 40)) > scalar {
+					bits8 = bits8 | 32u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 48)) > scalar {
+					bits8 = bits8 | 64u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 56)) > scalar {
+					bits8 = bits8 | 128u8
+				}
+				outVals.AppendU8(bits8)
+				bIdx += 1
+			}
+		}
+		.Ge => {
+			for bIdx < fullBytes {
+				let base = (bIdx << 3) * 8
+				_ = raw[base + 63]
+				var bits8: U8 = 0u8
+				if F64.FromBits(ReadU64LEFast(raw, base)) >= scalar {
+					bits8 = bits8 | 1u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 8)) >= scalar {
+					bits8 = bits8 | 2u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 16)) >= scalar {
+					bits8 = bits8 | 4u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 24)) >= scalar {
+					bits8 = bits8 | 8u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 32)) >= scalar {
+					bits8 = bits8 | 16u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 40)) >= scalar {
+					bits8 = bits8 | 32u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 48)) >= scalar {
+					bits8 = bits8 | 64u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 56)) >= scalar {
+					bits8 = bits8 | 128u8
+				}
+				outVals.AppendU8(bits8)
+				bIdx += 1
+			}
+		}
+		.Lt => {
+			for bIdx < fullBytes {
+				let base = (bIdx << 3) * 8
+				_ = raw[base + 63]
+				var bits8: U8 = 0u8
+				if F64.FromBits(ReadU64LEFast(raw, base)) < scalar {
+					bits8 = bits8 | 1u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 8)) < scalar {
+					bits8 = bits8 | 2u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 16)) < scalar {
+					bits8 = bits8 | 4u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 24)) < scalar {
+					bits8 = bits8 | 8u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 32)) < scalar {
+					bits8 = bits8 | 16u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 40)) < scalar {
+					bits8 = bits8 | 32u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 48)) < scalar {
+					bits8 = bits8 | 64u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 56)) < scalar {
+					bits8 = bits8 | 128u8
+				}
+				outVals.AppendU8(bits8)
+				bIdx += 1
+			}
+		}
+		.Le => {
+			for bIdx < fullBytes {
+				let base = (bIdx << 3) * 8
+				_ = raw[base + 63]
+				var bits8: U8 = 0u8
+				if F64.FromBits(ReadU64LEFast(raw, base)) <= scalar {
+					bits8 = bits8 | 1u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 8)) <= scalar {
+					bits8 = bits8 | 2u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 16)) <= scalar {
+					bits8 = bits8 | 4u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 24)) <= scalar {
+					bits8 = bits8 | 8u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 32)) <= scalar {
+					bits8 = bits8 | 16u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 40)) <= scalar {
+					bits8 = bits8 | 32u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 48)) <= scalar {
+					bits8 = bits8 | 64u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 56)) <= scalar {
+					bits8 = bits8 | 128u8
+				}
+				outVals.AppendU8(bits8)
+				bIdx += 1
+			}
+		}
+		.Eq => {
+			for bIdx < fullBytes {
+				let base = (bIdx << 3) * 8
+				_ = raw[base + 63]
+				var bits8: U8 = 0u8
+				if F64.FromBits(ReadU64LEFast(raw, base)) == scalar {
+					bits8 = bits8 | 1u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 8)) == scalar {
+					bits8 = bits8 | 2u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 16)) == scalar {
+					bits8 = bits8 | 4u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 24)) == scalar {
+					bits8 = bits8 | 8u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 32)) == scalar {
+					bits8 = bits8 | 16u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 40)) == scalar {
+					bits8 = bits8 | 32u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 48)) == scalar {
+					bits8 = bits8 | 64u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 56)) == scalar {
+					bits8 = bits8 | 128u8
+				}
+				outVals.AppendU8(bits8)
+				bIdx += 1
+			}
+		}
+		.Neq => {
+			for bIdx < fullBytes {
+				let base = (bIdx << 3) * 8
+				_ = raw[base + 63]
+				var bits8: U8 = 0u8
+				if F64.FromBits(ReadU64LEFast(raw, base)) != scalar {
+					bits8 = bits8 | 1u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 8)) != scalar {
+					bits8 = bits8 | 2u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 16)) != scalar {
+					bits8 = bits8 | 4u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 24)) != scalar {
+					bits8 = bits8 | 8u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 32)) != scalar {
+					bits8 = bits8 | 16u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 40)) != scalar {
+					bits8 = bits8 | 32u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 48)) != scalar {
+					bits8 = bits8 | 64u8
+				}
+				if F64.FromBits(ReadU64LEFast(raw, base + 56)) != scalar {
+					bits8 = bits8 | 128u8
+				}
+				outVals.AppendU8(bits8)
+				bIdx += 1
+			}
+		}
+	}
+	let remStart = fullBytes << 3
+	if remStart < n {
+		var bits8: U8 = 0u8
+		var k: I64 = 0
+		for remStart + k < n {
+			let v = F64.FromBits(ReadU64LEFast(raw, (remStart + k) * 8))
+			if CompareF64Op(v, scalar, op) {
+				bits8 = bits8 | (1u8 << (k as U8))
+			}
+			k += 1
+		}
+		outVals.AppendU8(bits8)
+	}
+	match BoolArray.New(outVals.Finish(), 0, n, array.Validity()) {
+		.Ok(a) => a
+		.Err(_) => panic "unreachable"
+	}
+}

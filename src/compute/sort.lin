@@ -1,0 +1,299 @@
+//! Total-order comparison helpers and stable sort APIs (`SortIndices`, `SortArray`, `SortBatch`, `SortBatchByName`).
+
+import arrow.schema { ArrowError; DataType }
+import arrow.buffer { NullBitmapBuilder }
+import arrow.array {
+	ArrowArray
+	BinaryBuilder
+	BoolArray
+	BoolBuilder
+	Date32Array
+	Float32Array
+	Float64Array
+	Int16Array
+	Int32Array
+	Int64Array
+	Int8Array
+	ListBuilder
+	NullArray
+	StructArray
+	TimestampArray
+	UInt16Array
+	UInt32Array
+	UInt64Array
+	UInt8Array
+	Utf8Array
+	Utf8Builder
+}
+import arrow.batch { RecordBatch }
+
+// ============================================================================
+// Stable Bottom-Up Merge Sort (`SortIndices`, `SortArray`, `SortBatch`)
+// ============================================================================
+
+/// Total order for F64: `-Inf < finite < +Inf < NaN`.
+fun TotalCmpF64(a: F64, b: F64) -> Ordering {
+	let aNaN = a != a
+	let bNaN = b != b
+	if aNaN && bNaN {
+		return .Equal
+	}
+	if aNaN {
+		return .Greater
+	}
+	if bNaN {
+		return .Less
+	}
+	if a < b {
+		.Less
+	} else if a > b {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+/// Total order for F32: `-Inf < finite < +Inf < NaN`.
+fun TotalCmpF32(a: F32, b: F32) -> Ordering {
+	let aNaN = a != a
+	let bNaN = b != b
+	if aNaN && bNaN {
+		return .Equal
+	}
+	if aNaN {
+		return .Greater
+	}
+	if bNaN {
+		return .Less
+	}
+	if a < b {
+		.Less
+	} else if a > b {
+		.Greater
+	} else {
+		.Equal
+	}
+}
+
+fun CompareAt(array: ArrowArray, i: I64, j: I64, opts: SortOptions) -> Ordering {
+	let vA = array.IsValid(i)
+	let vB = array.IsValid(j)
+	if !vA && !vB {
+		return .Equal
+	}
+	if !vA {
+		return if opts.nullsFirst { .Less } else { .Greater }
+	}
+	if !vB {
+		return if opts.nullsFirst { .Greater } else { .Less }
+	}
+	let rawOrd: Ordering = match array {
+		.Boolean(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => false
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => false
+			}
+			CompareBoolOrd(x, y)
+		}
+		.Int8(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0i8
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0i8
+			}
+			x.Cmp(y)
+		}
+		.Int16(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0i16
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0i16
+			}
+			x.Cmp(y)
+		}
+		.Int32(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0i32
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0i32
+			}
+			x.Cmp(y)
+		}
+		.Int64(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0
+			}
+			x.Cmp(y)
+		}
+		.UInt8(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0u8
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0u8
+			}
+			x.Cmp(y)
+		}
+		.UInt16(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0u16
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0u16
+			}
+			x.Cmp(y)
+		}
+		.UInt32(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0u32
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0u32
+			}
+			x.Cmp(y)
+		}
+		.UInt64(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0u64
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0u64
+			}
+			x.Cmp(y)
+		}
+		.Float32(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0.0f32
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0.0f32
+			}
+			TotalCmpF32(x, y)
+		}
+		.Float64(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0.0
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0.0
+			}
+			TotalCmpF64(x, y)
+		}
+		.Date32(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0i32
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0i32
+			}
+			x.Cmp(y)
+		}
+		.Timestamp(a) => {
+			let x = match a.Value(i) {
+				.Some(v) => v
+				.None => 0
+			}
+			let y = match a.Value(j) {
+				.Some(v) => v
+				.None => 0
+			}
+			x.Cmp(y)
+		}
+		.Utf8(a) => {
+			match a.ValueBytes(i) {
+				.Some(x) => match a.ValueBytes(j) {
+					.Some(y) => CompareBytes(x, y)
+					.None => .Equal
+				}
+				.None => .Equal
+			}
+		}
+		.Binary(a) => {
+			match a.Value(i) {
+				.Some(x) => match a.Value(j) {
+					.Some(y) => CompareBytes(x, y)
+					.None => .Equal
+				}
+				.None => .Equal
+			}
+		}
+		_ => .Equal
+	}
+	if opts.descending {
+		match rawOrd {
+			.Less => .Greater
+			.Greater => .Less
+			.Equal => .Equal
+		}
+	} else {
+		rawOrd
+	}
+}
+
+fun IsSortableType(dt: DataType) -> Bool {
+	match dt {
+		.Null | .List(_) | .Struct(_) => false
+		_ => true
+	}
+}
+
+/// Computes stable sort permutation indices (`Int64Array`) ordering `array` according to `options`.
+pub fun SortIndices(array: ArrowArray, options: SortOptions) -> Int64Array ! ArrowError {
+	SortIndicesFast(array, options)
+}
+
+/// Returns a sorted copy of `array` using `SortIndices` + `Take`.
+pub fun SortArray(array: ArrowArray, options: SortOptions) -> ArrowArray ! ArrowError {
+	let idx = try SortIndices(array, options)
+	Take(array, idx)
+}
+
+/// Sorts all columns of `batch` by the column at `columnIndex`.
+pub fun SortBatch(batch: RecordBatch, columnIndex: I64, options: SortOptions) -> RecordBatch ! ArrowError {
+	let col = match batch.Column(columnIndex) {
+		.Some(c) => c
+		.None => return .Err(ArrowError.New(.OutOfBounds, "SortBatch column index out of bounds"))
+	}
+	let idx = try SortIndices(col, options)
+	TakeBatch(batch, idx)
+}
+
+/// Sorts all columns of `batch` by the named column `columnName`.
+pub fun SortBatchByName(batch: RecordBatch, columnName: String, options: SortOptions) -> RecordBatch ! ArrowError {
+	match batch.Schema().IndexOf(columnName) {
+		.Some(idx) => SortBatch(batch, idx, options)
+		.None => .Err(ArrowError.New(.SchemaMismatch, "SortBatchByName column not found: " + columnName))
+	}
+}

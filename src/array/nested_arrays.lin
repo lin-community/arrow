@@ -1,0 +1,320 @@
+//! Nested `ListArray` and `StructArray` Apache Arrow arrays.
+
+import arrow.schema { ArrowError; DataType; Field }
+import arrow.buffer { Buffer; NullBitmap }
+
+// ============================================================================
+// Nested Arrays: ListArray, StructArray
+// ============================================================================
+
+pub struct ListArray {
+	itemType: DataType
+	offsets: Buffer
+	values: ^ArrowArray
+	len: I64
+	validity: ?NullBitmap
+}
+
+def ListArray {
+	pub fun New(
+		itemType: DataType,
+		offsets: Buffer,
+		values: ArrowArray,
+		len: I64,
+		validity: ?NullBitmap,
+	) -> ListArray ! ArrowError {
+		if values.DataType() != itemType {
+			return .Err(ArrowError.New(.TypeMismatch, "ListArray child values type does not match itemType"))
+		}
+		try ValidateOffsets(offsets, len, values.Len())
+		try ValidateValidity(validity, len)
+		let offView = try offsets.Slice(0, (len + 1) * 4)
+		.Ok(ListArray{
+			itemType: itemType
+			offsets: offView
+			values: box values
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		DataType.ListOf(self.itemType)
+	}
+
+	pub fun ItemType(self) -> DataType {
+		self.itemType
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun OffsetsBuffer(self) -> Buffer {
+		self.offsets
+	}
+
+	pub fun Values(self) -> ArrowArray {
+		*self.values
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun ValueOffsets(self, index: I64) -> ?struct(I32, I32) {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		let start = match self.offsets.GetI32(index * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let end = match self.offsets.GetI32((index + 1) * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(.(start, end))
+	}
+
+	/// Returns the zero-copy child slice corresponding to list element `index`, or `.None` if null or out of bounds.
+	pub fun Value(self, index: I64) -> ?ArrowArray {
+		if !self.IsValid(index) {
+			return .None
+		}
+		match self.ValueOffsets(index) {
+			.Some(pair) => {
+				let start = pair.0 as I64
+				let length = (pair.1 - pair.0) as I64
+				match (*self.values).Slice(start, length) {
+					.Ok(sliced) => .Some(sliced)
+					.Err(_) => .None
+				}
+			}
+			.None => .None
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> ListArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let offView = try self.offsets.Slice(offset * 4, (length + 1) * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(ListArray{
+			itemType: self.itemType
+			offsets: offView
+			values: self.values
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: ListArray) -> Bool {
+		if self.itemType != other.itemType || self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			match self.Value(i) {
+				.None => match other.Value(i) {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(a) => match other.Value(i) {
+					.None => return false
+					.Some(b) => if !a.Equals(b) {
+						return false
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct StructArray {
+	fields: List[Field]
+	columns: List[ArrowArray]
+	len: I64
+	validity: ?NullBitmap
+}
+
+def StructArray {
+	pub fun New(
+		fields: List[Field],
+		columns: List[ArrowArray],
+		len: I64,
+		validity: ?NullBitmap,
+	) -> StructArray ! ArrowError {
+		if len < 0 {
+			return .Err(ArrowError.New(.InvalidArgument, "StructArray length cannot be negative"))
+		}
+		if fields.Len() != columns.Len() {
+			return .Err(ArrowError.New(.SchemaMismatch, "StructArray field count does not match column count"))
+		}
+		try ValidateValidity(validity, len)
+		var i: I64 = 0
+		for i < fields.Len() {
+			if columns[i].DataType() != fields[i].dataType {
+				return .Err(ArrowError.New(.TypeMismatch, "StructArray column type mismatch at field: " + fields[i].name))
+			}
+			if columns[i].Len() != len {
+				return .Err(ArrowError.New(.SchemaMismatch, "StructArray child column length does not match struct length"))
+			}
+			if !fields[i].nullable && columns[i].NullCount() > 0 {
+				// Per Arrow spec, child columns may carry nulls only where struct parent is null,
+				// unless strict non-nullability is violated on valid rows.
+				var r: I64 = 0
+				for r < len {
+					if ValidityIsValid(validity, len, r) && columns[i].IsNull(r) {
+						return .Err(ArrowError.New(
+							.NullabilityViolation,
+							"non-nullable struct child field contains null: " + fields[i].name,
+						))
+					}
+					r += 1
+				}
+			}
+			i += 1
+		}
+		.Ok(StructArray{
+			fields: fields
+			columns: columns
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		DataType.StructOf(self.fields)
+	}
+
+	pub fun Fields(self) -> List[Field] {
+		self.fields
+	}
+
+	pub fun Columns(self) -> List[ArrowArray] {
+		self.columns
+	}
+
+	pub fun NumFields(self) -> I64 {
+		self.fields.Len()
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun Column(self, index: I64) -> ?ArrowArray {
+		if index < 0 || index >= self.columns.Len() {
+			return .None
+		}
+		.Some(self.columns[index])
+	}
+
+	pub fun ColumnByName(self, name: String) -> ?ArrowArray {
+		var i: I64 = 0
+		for i < self.fields.Len() {
+			if self.fields[i].name == name {
+				return .Some(self.columns[i])
+			}
+			i += 1
+		}
+		.None
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> StructArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let slicedCols = List[ArrowArray].WithCapacity(self.columns.Len())
+		var i: I64 = 0
+		for i < self.columns.Len() {
+			slicedCols.Push(try self.columns[i].Slice(offset, length))
+			i += 1
+		}
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(StructArray{
+			fields: self.fields
+			columns: slicedCols
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: StructArray) -> Bool {
+		if self.DataType() != other.DataType() || self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var r: I64 = 0
+		for r < self.len {
+			if self.IsValid(r) != other.IsValid(r) {
+				return false
+			}
+			r += 1
+		}
+		var c: I64 = 0
+		for c < self.columns.Len() {
+			// Compare valid rows (when parent struct is null, child slot values are ignored per Arrow spec).
+			if self.NullCount() == 0 {
+				if !self.columns[c].Equals(other.columns[c]) {
+					return false
+				}
+			} else {
+				var idx: I64 = 0
+				for idx < self.len {
+					if self.IsValid(idx) {
+						let aSlice = match self.columns[c].Slice(idx, 1) {
+							.Ok(s) => s
+							.Err(_) => return false
+						}
+						let bSlice = match other.columns[c].Slice(idx, 1) {
+							.Ok(s) => s
+							.Err(_) => return false
+						}
+						if !aSlice.Equals(bSlice) {
+							return false
+						}
+					}
+					idx += 1
+				}
+			}
+			c += 1
+		}
+		true
+	}
+}

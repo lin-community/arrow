@@ -1,0 +1,355 @@
+//! Null-aware min, max, and mean aggregation kernels (`MinInt64`, `MaxInt64`, `MinFloat64`, `MaxFloat64`, `Mean`, `MinUtf8`, `MaxUtf8`).
+
+import arrow.schema { ArrowError; DataType }
+import arrow.buffer { NullBitmapBuilder }
+import arrow.array {
+	ArrowArray
+	BinaryBuilder
+	BoolArray
+	BoolBuilder
+	Date32Array
+	Float32Array
+	Float64Array
+	Int16Array
+	Int32Array
+	Int64Array
+	Int8Array
+	ListBuilder
+	NullArray
+	StructArray
+	TimestampArray
+	UInt16Array
+	UInt32Array
+	UInt64Array
+	UInt8Array
+	Utf8Array
+	Utf8Builder
+}
+import arrow.batch { RecordBatch }
+
+pub fun MinInt64(array: ArrowArray) -> ?I64 ! ArrowError {
+	let n = array.Len()
+	var hasVal = false
+	var best: I64 = 0
+	match array {
+		.Int8(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x < best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int16(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x < best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x < best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int64(a) => return .Ok(MinMaxI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, false))
+		.Date32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x < best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Timestamp(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(x) => {
+						if !hasVal || x < best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		_ => return .Err(ArrowError.New(.TypeMismatch, "MinInt64 requires signed integer or temporal array"))
+	}
+	if !hasVal {
+		.Ok(.None)
+	} else {
+		.Ok(.Some(best))
+	}
+}
+
+/// Null-aware signed integer maximum (supports `Int8/16/32/64`, `Date32`, `Timestamp`).
+pub fun MaxInt64(array: ArrowArray) -> ?I64 ! ArrowError {
+	let n = array.Len()
+	var hasVal = false
+	var best: I64 = 0
+	match array {
+		.Int8(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x > best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int16(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x > best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x > best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int64(a) => return .Ok(MinMaxI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, true))
+		.Date32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as I64
+						if !hasVal || x > best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Timestamp(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(x) => {
+						if !hasVal || x > best {
+							best = x
+							hasVal = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		_ => return .Err(ArrowError.New(.TypeMismatch, "MaxInt64 requires signed integer or temporal array"))
+	}
+	if !hasVal {
+		.Ok(.None)
+	} else {
+		.Ok(.Some(best))
+	}
+}
+
+/// Null-aware floating-point minimum (ignores `NaN` values unless no non-NaN valid value exists).
+pub fun MinFloat64(array: ArrowArray) -> ?F64 ! ArrowError {
+	let n = array.Len()
+	var hasFinite = false
+	var sawNaN = false
+	var best: F64 = 0.0
+	match array {
+		.Float32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as F64
+						if x != x {
+							sawNaN = true
+						} else if !hasFinite || x < best {
+							best = x
+							hasFinite = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Float64(a) => return .Ok(MinMaxF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, false))
+		_ => return .Err(ArrowError.New(.TypeMismatch, "MinFloat64 requires Float32 or Float64 array"))
+	}
+	if hasFinite {
+		.Ok(.Some(best))
+	} else if sawNaN {
+		.Ok(.Some(F64.FromBits(0x7FF8000000000000u64)))
+	} else {
+		.Ok(.None)
+	}
+}
+
+/// Null-aware floating-point maximum (ignores `NaN` values unless no non-NaN valid value exists).
+pub fun MaxFloat64(array: ArrowArray) -> ?F64 ! ArrowError {
+	let n = array.Len()
+	var hasFinite = false
+	var sawNaN = false
+	var best: F64 = 0.0
+	match array {
+		.Float32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						let x = v as F64
+						if x != x {
+							sawNaN = true
+						} else if !hasFinite || x > best {
+							best = x
+							hasFinite = true
+						}
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Float64(a) => return .Ok(MinMaxF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n, true))
+		_ => return .Err(ArrowError.New(.TypeMismatch, "MaxFloat64 requires Float32 or Float64 array"))
+	}
+	if hasFinite {
+		.Ok(.Some(best))
+	} else if sawNaN {
+		.Ok(.Some(F64.FromBits(0x7FF8000000000000u64)))
+	} else {
+		.Ok(.None)
+	}
+}
+
+/// Null-aware arithmetic mean for any numeric array, returning `.Ok(.None)` if 0 valid elements exist.
+pub fun Mean(array: ArrowArray) -> ?F64 ! ArrowError {
+	let valid = CountValid(array)
+	let sumOpt = try SumFloat64(array)
+	match sumOpt {
+		.None => .Ok(.None)
+		.Some(s) => .Ok(.Some(s / valid as F64))
+	}
+}
+
+/// Null-aware lexicographical minimum over a `Utf8Array`.
+pub fun MinUtf8(array: Utf8Array) -> ?String {
+	var hasVal = false
+	var bestIdx: I64 = 0
+	var i: I64 = 0
+	for i < array.Len() {
+		match array.ValueBytes(i) {
+			.Some(cur) => {
+				if !hasVal {
+					bestIdx = i
+					hasVal = true
+				} else {
+					match array.ValueBytes(bestIdx) {
+						.Some(best) => if CompareBytes(cur, best) == .Less {
+							bestIdx = i
+						}
+						.None => {}
+					}
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	if !hasVal { .None } else { array.Value(bestIdx) }
+}
+
+/// Null-aware lexicographical maximum over a `Utf8Array`.
+pub fun MaxUtf8(array: Utf8Array) -> ?String {
+	var hasVal = false
+	var bestIdx: I64 = 0
+	var i: I64 = 0
+	for i < array.Len() {
+		match array.ValueBytes(i) {
+			.Some(cur) => {
+				if !hasVal {
+					bestIdx = i
+					hasVal = true
+				} else {
+					match array.ValueBytes(bestIdx) {
+						.Some(best) => if CompareBytes(cur, best) == .Greater {
+							bestIdx = i
+						}
+						.None => {}
+					}
+				}
+			}
+			.None => {}
+		}
+		i += 1
+	}
+	if !hasVal { .None } else { array.Value(bestIdx) }
+}

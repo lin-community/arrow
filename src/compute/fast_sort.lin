@@ -119,27 +119,55 @@ fun SortU64KeysStable(indices: List[I64], keys: List[U64], descending: Bool) {
 			var p = left
 			var q = mid
 			var out = left
-			if descending {
-				for p < mid && q < right {
-					if keys[src[p]] >= keys[src[q]] {
-						dst[out] = src[p]
-						p += 1
-					} else {
-						dst[out] = src[q]
-						q += 1
+			if p < mid && q < right {
+				var pIdx = src[p]
+				var pKey = keys[pIdx]
+				var qIdx = src[q]
+				var qKey = keys[qIdx]
+				if descending {
+					for {
+						if pKey >= qKey {
+							dst[out] = pIdx
+							p += 1
+							out += 1
+							if p >= mid {
+								break
+							}
+							pIdx = src[p]
+							pKey = keys[pIdx]
+						} else {
+							dst[out] = qIdx
+							q += 1
+							out += 1
+							if q >= right {
+								break
+							}
+							qIdx = src[q]
+							qKey = keys[qIdx]
+						}
 					}
-					out += 1
-				}
-			} else {
-				for p < mid && q < right {
-					if keys[src[p]] <= keys[src[q]] {
-						dst[out] = src[p]
-						p += 1
-					} else {
-						dst[out] = src[q]
-						q += 1
+				} else {
+					for {
+						if pKey <= qKey {
+							dst[out] = pIdx
+							p += 1
+							out += 1
+							if p >= mid {
+								break
+							}
+							pIdx = src[p]
+							pKey = keys[pIdx]
+						} else {
+							dst[out] = qIdx
+							q += 1
+							out += 1
+							if q >= right {
+								break
+							}
+							qIdx = src[q]
+							qKey = keys[qIdx]
+						}
 					}
-					out += 1
 				}
 			}
 			for p < mid {
@@ -192,14 +220,58 @@ fun PartitionAndSortNumeric(n: I64, validity: ?NullBitmap, keys: List[U64], opti
 			let nullCount = n - validCount
 			let validIdx = List[I64].WithCapacity(validCount)
 			let nullIdx = List[I64].WithCapacity(nullCount)
-			var i: I64 = 0
-			for i < n {
-				if bm.IsValid(i) {
-					validIdx.Push(i)
-				} else {
-					nullIdx.Push(i)
+			if (bm.BitOffset() & 7) == 0 {
+				let vraw = bm.Buffer().AsSlice()
+				let vStart = bm.BitOffset() >> 3
+				let fullBytes = n >> 3
+				var bIdx: I64 = 0
+				for bIdx < fullBytes {
+					let vb = vraw[vStart + bIdx]
+					let rowBase = bIdx << 3
+					if vb == 0xFFu8 {
+						var k: I64 = 0
+						for k < 8 {
+							validIdx.Push(rowBase + k)
+							k += 1
+						}
+					} else if vb == 0u8 {
+						var k: I64 = 0
+						for k < 8 {
+							nullIdx.Push(rowBase + k)
+							k += 1
+						}
+					} else {
+						var k: I64 = 0
+						for k < 8 {
+							if ((vb >> (k as U8)) & 1u8) != 0u8 {
+								validIdx.Push(rowBase + k)
+							} else {
+								nullIdx.Push(rowBase + k)
+							}
+							k += 1
+						}
+					}
+					bIdx += 1
 				}
-				i += 1
+				var i = fullBytes << 3
+				for i < n {
+					if bm.IsValid(i) {
+						validIdx.Push(i)
+					} else {
+						nullIdx.Push(i)
+					}
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				for i < n {
+					if bm.IsValid(i) {
+						validIdx.Push(i)
+					} else {
+						nullIdx.Push(i)
+					}
+					i += 1
+				}
 			}
 			SortU64KeysStable(validIdx, keys, options.descending)
 			if options.nullsFirst {

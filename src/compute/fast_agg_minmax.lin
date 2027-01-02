@@ -1,0 +1,367 @@
+//! Pure-safe vectorized columnar min/max kernels (`MinMaxF64Fast`, `MinMaxI64Fast`)
+//! with 4x/8x unrolling and byte-level validity bitmap skipping (`0x00` skip-8,
+//! `0xFF` branchless-8, `TrailingZeros64`).
+
+import core.bits
+import arrow.buffer { NullBitmap; ReadU64LEFast }
+
+@Inline
+fun Min4I64(a: I64, b: I64, c: I64, d: I64) -> I64 {
+	let m01 = if a < b { a } else { b }
+	let m23 = if c < d { c } else { d }
+	if m01 < m23 { m01 } else { m23 }
+}
+
+@Inline
+fun Max4I64(a: I64, b: I64, c: I64, d: I64) -> I64 {
+	let m01 = if a > b { a } else { b }
+	let m23 = if c > d { c } else { d }
+	if m01 > m23 { m01 } else { m23 }
+}
+
+fun MinMaxF64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64, isMax: Bool) -> ?F64 {
+	if n == 0 {
+		return .None
+	}
+	var hasFinite = false
+	var sawNaN = false
+	var best: F64 = 0.0
+	match validity {
+		.None => {
+			var i: I64 = 0
+			if isMax {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let x0 = F64.FromBits(ReadU64LEFast(raw, base))
+					let x1 = F64.FromBits(ReadU64LEFast(raw, base + 8))
+					let x2 = F64.FromBits(ReadU64LEFast(raw, base + 16))
+					let x3 = F64.FromBits(ReadU64LEFast(raw, base + 24))
+					if x0 == x0 && x1 == x1 && x2 == x2 && x3 == x3 {
+						let m01 = if x0 > x1 { x0 } else { x1 }
+						let m23 = if x2 > x3 { x2 } else { x3 }
+						let m4 = if m01 > m23 { m01 } else { m23 }
+						if !hasFinite || m4 > best {
+							best = m4
+							hasFinite = true
+						}
+					} else {
+						var k: I64 = 0
+						for k < 4 {
+							let x = LoadF64(raw, i + k)
+							if x != x {
+								sawNaN = true
+							} else if !hasFinite || x > best {
+								best = x
+								hasFinite = true
+							}
+							k += 1
+						}
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadF64(raw, i)
+					if x != x {
+						sawNaN = true
+					} else if !hasFinite || x > best {
+						best = x
+						hasFinite = true
+					}
+					i += 1
+				}
+			} else {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let x0 = F64.FromBits(ReadU64LEFast(raw, base))
+					let x1 = F64.FromBits(ReadU64LEFast(raw, base + 8))
+					let x2 = F64.FromBits(ReadU64LEFast(raw, base + 16))
+					let x3 = F64.FromBits(ReadU64LEFast(raw, base + 24))
+					if x0 == x0 && x1 == x1 && x2 == x2 && x3 == x3 {
+						let m01 = if x0 < x1 { x0 } else { x1 }
+						let m23 = if x2 < x3 { x2 } else { x3 }
+						let m4 = if m01 < m23 { m01 } else { m23 }
+						if !hasFinite || m4 < best {
+							best = m4
+							hasFinite = true
+						}
+					} else {
+						var k: I64 = 0
+						for k < 4 {
+							let x = LoadF64(raw, i + k)
+							if x != x {
+								sawNaN = true
+							} else if !hasFinite || x < best {
+								best = x
+								hasFinite = true
+							}
+							k += 1
+						}
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadF64(raw, i)
+					if x != x {
+						sawNaN = true
+					} else if !hasFinite || x < best {
+						best = x
+						hasFinite = true
+					}
+					i += 1
+				}
+			}
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .None
+			}
+			if (bm.BitOffset() & 7) == 0 {
+				let vraw = bm.Buffer().AsSlice()
+				let vStart = bm.BitOffset() >> 3
+				let fullBytes = n >> 3
+				var bIdx: I64 = 0
+				for bIdx < fullBytes {
+					let vb = vraw[vStart + bIdx]
+					let rowBase = bIdx << 3
+					if vb == 0xFFu8 {
+						let base = rowBase * 8
+						_ = raw[base + 63]
+						var k: I64 = 0
+						for k < 8 {
+							let x = F64.FromBits(ReadU64LEFast(raw, base + k * 8))
+							if x != x {
+								sawNaN = true
+							} else if !hasFinite || (if isMax { x > best } else { x < best }) {
+								best = x
+								hasFinite = true
+							}
+							k += 1
+						}
+					} else if vb != 0u8 {
+						var m = vb as U64
+						for m != 0u64 {
+							let tz = bits.TrailingZeros64(m)
+							let x = LoadF64(raw, rowBase + tz)
+							if x != x {
+								sawNaN = true
+							} else if !hasFinite || (if isMax { x > best } else { x < best }) {
+								best = x
+								hasFinite = true
+							}
+							m = m & m - 1u64
+						}
+					}
+					bIdx += 1
+				}
+				var i = fullBytes << 3
+				for i < n {
+					if bm.IsValid(i) {
+						let x = LoadF64(raw, i)
+						if x != x {
+							sawNaN = true
+						} else if !hasFinite || (if isMax { x > best } else { x < best }) {
+							best = x
+							hasFinite = true
+						}
+					}
+					i += 1
+				}
+			} else {
+				var i: I64 = 0
+				for i < n {
+					if bm.IsValid(i) {
+						let x = LoadF64(raw, i)
+						if x != x {
+							sawNaN = true
+						} else if !hasFinite || (if isMax { x > best } else { x < best }) {
+							best = x
+							hasFinite = true
+						}
+					}
+					i += 1
+				}
+			}
+		}
+	}
+	if hasFinite {
+		.Some(best)
+	} else if sawNaN {
+		.Some(F64.FromBits(0x7FF8000000000000u64))
+	} else {
+		.None
+	}
+}
+
+fun MinMaxI64Fast(raw: Slice[U8], validity: ?NullBitmap, n: I64, isMax: Bool) -> ?I64 {
+	if n == 0 {
+		return .None
+	}
+	match validity {
+		.None => {
+			var best = LoadI64(raw, 0)
+			var i: I64 = 1
+			if isMax {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let m4 = Max4I64(
+						ReadU64LEFast(raw, base) as I64,
+						ReadU64LEFast(raw, base + 8) as I64,
+						ReadU64LEFast(raw, base + 16) as I64,
+						ReadU64LEFast(raw, base + 24) as I64,
+					)
+					if m4 > best {
+						best = m4
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadI64(raw, i)
+					if x > best {
+						best = x
+					}
+					i += 1
+				}
+			} else {
+				for n - i >= 4 {
+					let base = i * 8
+					_ = raw[base + 31]
+					let m4 = Min4I64(
+						ReadU64LEFast(raw, base) as I64,
+						ReadU64LEFast(raw, base + 8) as I64,
+						ReadU64LEFast(raw, base + 16) as I64,
+						ReadU64LEFast(raw, base + 24) as I64,
+					)
+					if m4 < best {
+						best = m4
+					}
+					i += 4
+				}
+				for i < n {
+					let x = LoadI64(raw, i)
+					if x < best {
+						best = x
+					}
+					i += 1
+				}
+			}
+			.Some(best)
+		}
+		.Some(bm) => {
+			if bm.ValidCount() == 0 {
+				return .None
+			}
+			var hasVal = false
+			var best: I64 = 0
+			if (bm.BitOffset() & 7) == 0 {
+				let vraw = bm.Buffer().AsSlice()
+				let vStart = bm.BitOffset() >> 3
+				let fullBytes = n >> 3
+				var bIdx: I64 = 0
+				if isMax {
+					for bIdx < fullBytes {
+						let vb = vraw[vStart + bIdx]
+						let rowBase = bIdx << 3
+						if vb == 0xFFu8 {
+							let base = rowBase * 8
+							_ = raw[base + 63]
+							let lo = Max4I64(
+								ReadU64LEFast(raw, base) as I64,
+								ReadU64LEFast(raw, base + 8) as I64,
+								ReadU64LEFast(raw, base + 16) as I64,
+								ReadU64LEFast(raw, base + 24) as I64,
+							)
+							let hi = Max4I64(
+								ReadU64LEFast(raw, base + 32) as I64,
+								ReadU64LEFast(raw, base + 40) as I64,
+								ReadU64LEFast(raw, base + 48) as I64,
+								ReadU64LEFast(raw, base + 56) as I64,
+							)
+							let m8 = if lo > hi { lo } else { hi }
+							if !hasVal || m8 > best {
+								best = m8
+								hasVal = true
+							}
+						} else if vb != 0u8 {
+							var m = vb as U64
+							for m != 0u64 {
+								let tz = bits.TrailingZeros64(m)
+								let x = LoadI64(raw, rowBase + tz)
+								if !hasVal || x > best {
+									best = x
+									hasVal = true
+								}
+								m = m & m - 1u64
+							}
+						}
+						bIdx += 1
+					}
+				} else {
+					for bIdx < fullBytes {
+						let vb = vraw[vStart + bIdx]
+						let rowBase = bIdx << 3
+						if vb == 0xFFu8 {
+							let base = rowBase * 8
+							_ = raw[base + 63]
+							let lo = Min4I64(
+								ReadU64LEFast(raw, base) as I64,
+								ReadU64LEFast(raw, base + 8) as I64,
+								ReadU64LEFast(raw, base + 16) as I64,
+								ReadU64LEFast(raw, base + 24) as I64,
+							)
+							let hi = Min4I64(
+								ReadU64LEFast(raw, base + 32) as I64,
+								ReadU64LEFast(raw, base + 40) as I64,
+								ReadU64LEFast(raw, base + 48) as I64,
+								ReadU64LEFast(raw, base + 56) as I64,
+							)
+							let m8 = if lo < hi { lo } else { hi }
+							if !hasVal || m8 < best {
+								best = m8
+								hasVal = true
+							}
+						} else if vb != 0u8 {
+							var m = vb as U64
+							for m != 0u64 {
+								let tz = bits.TrailingZeros64(m)
+								let x = LoadI64(raw, rowBase + tz)
+								if !hasVal || x < best {
+									best = x
+									hasVal = true
+								}
+								m = m & m - 1u64
+							}
+						}
+						bIdx += 1
+					}
+				}
+				var i = fullBytes << 3
+				for i < n {
+					if bm.IsValid(i) {
+						let x = LoadI64(raw, i)
+						if !hasVal || (if isMax { x > best } else { x < best }) {
+							best = x
+							hasVal = true
+						}
+					}
+					i += 1
+				}
+				return if hasVal { .Some(best) } else { .None }
+			}
+			var i: I64 = 0
+			for i < n {
+				if bm.IsValid(i) {
+					let x = LoadI64(raw, i)
+					if !hasVal || (if isMax { x > best } else { x < best }) {
+						best = x
+						hasVal = true
+					}
+				}
+				i += 1
+			}
+			if hasVal { .Some(best) } else { .None }
+		}
+	}
+}

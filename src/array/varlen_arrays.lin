@@ -1,0 +1,305 @@
+//! Variable-length `BinaryArray` and `Utf8Array` Apache Arrow arrays.
+
+import arrow.schema { ArrowError; DataType; IsValidUtf8 }
+import arrow.buffer { Buffer; NullBitmap; ReadU32LEFast }
+
+// ============================================================================
+// Variable-Length Binary & UTF-8 Arrays (I32 offsets + contiguous data buffer)
+// ============================================================================
+
+pub struct BinaryArray {
+	offsets: Buffer
+	data: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def BinaryArray {
+	pub fun New(offsets: Buffer, data: Buffer, len: I64, validity: ?NullBitmap) -> BinaryArray ! ArrowError {
+		try ValidateOffsets(offsets, len, data.Len())
+		try ValidateValidity(validity, len)
+		let offView = try offsets.Slice(0, (len + 1) * 4)
+		.Ok(BinaryArray{
+			offsets: offView
+			data: data
+			len: len
+			validity: NormalizeValidity(validity)
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Binary
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun OffsetsBuffer(self) -> Buffer {
+		self.offsets
+	}
+
+	pub fun DataBuffer(self) -> Buffer {
+		self.data
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun ValueOffsets(self, index: I64) -> ?struct(I32, I32) {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		let start = match self.offsets.GetI32(index * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let end = match self.offsets.GetI32((index + 1) * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(.(start, end))
+	}
+
+	pub fun Value(self, index: I64) -> ?Slice[U8] {
+		if !self.IsValid(index) {
+			return .None
+		}
+		match self.ValueOffsets(index) {
+			.Some(pair) => {
+				let s = pair.0 as I64
+				let e = pair.1 as I64
+				.Some(self.data.AsSlice()[s..e])
+			}
+			.None => .None
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> BinaryArray ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let offView = try self.offsets.Slice(offset * 4, (length + 1) * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(BinaryArray{
+			offsets: offView
+			data: self.data
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: BinaryArray) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			match self.Value(i) {
+				.None => match other.Value(i) {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(a) => match other.Value(i) {
+					.None => return false
+					.Some(b) => {
+						if a.Len() != b.Len() {
+							return false
+						}
+						var j: I64 = 0
+						for j < a.Len() {
+							if a[j] != b[j] {
+								return false
+							}
+							j += 1
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}
+
+pub struct Utf8Array {
+	offsets: Buffer
+	data: Buffer
+	len: I64
+	validity: ?NullBitmap
+}
+
+def Utf8Array {
+	/// Constructs a validated `Utf8Array`, checking offset monotonicity and strict UTF-8 validity for all valid slots.
+	pub fun New(offsets: Buffer, data: Buffer, len: I64, validity: ?NullBitmap) -> Utf8Array ! ArrowError {
+		try ValidateOffsets(offsets, len, data.Len())
+		try ValidateValidity(validity, len)
+		let offView = try offsets.Slice(0, (len + 1) * 4)
+		let offRaw = offView.AsSlice()
+		let raw = data.AsSlice()
+		let normVal = NormalizeValidity(validity)
+		if len > 0 {
+			match normVal {
+				.None => {
+					// Fast path: validate entire contiguous span once via SIMD U8x16, then ensure no boundary splits a multi-byte char.
+					let first = ReadU32LEFast(offRaw, 0) as I64
+					let last = ReadU32LEFast(offRaw, len * 4) as I64
+					if last > first {
+						if !IsValidUtf8(raw[first..last]) {
+							return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array contains invalid UTF-8 byte sequence"))
+						}
+						var i: I64 = 1
+						for i < len {
+							let off = ReadU32LEFast(offRaw, i * 4) as I64
+							if off > first && off < last && (raw[off] & 0xC0u8) == 0x80u8 {
+								return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array offset splits UTF-8 sequence"))
+							}
+							i += 1
+						}
+					}
+				}
+				.Some(bm) => {
+					var i: I64 = 0
+					for i < len {
+						if bm.IsValid(i) {
+							let start = ReadU32LEFast(offRaw, i * 4) as I64
+							let end = ReadU32LEFast(offRaw, (i + 1) * 4) as I64
+							if !IsValidUtf8(raw[start..end]) {
+								return .Err(ArrowError.New(.InvalidUtf8, "Utf8Array contains invalid UTF-8 byte sequence"))
+							}
+						}
+						i += 1
+					}
+				}
+			}
+		}
+		.Ok(Utf8Array{
+			offsets: offView
+			data: data
+			len: len
+			validity: normVal
+		})
+	}
+
+	pub fun DataType(self) -> DataType {
+		.Utf8
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun IsEmpty(self) -> Bool {
+		self.len == 0
+	}
+
+	pub fun OffsetsBuffer(self) -> Buffer {
+		self.offsets
+	}
+
+	pub fun DataBuffer(self) -> Buffer {
+		self.data
+	}
+
+	pub fun Validity(self) -> ?NullBitmap {
+		self.validity
+	}
+
+	pub fun NullCount(self) -> I64 {
+		ValidityNullCount(self.validity)
+	}
+
+	pub fun IsValid(self, index: I64) -> Bool {
+		ValidityIsValid(self.validity, self.len, index)
+	}
+
+	pub fun IsNull(self, index: I64) -> Bool {
+		!self.IsValid(index)
+	}
+
+	pub fun ValueOffsets(self, index: I64) -> ?struct(I32, I32) {
+		if index < 0 || index >= self.len {
+			return .None
+		}
+		let start = match self.offsets.GetI32(index * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		let end = match self.offsets.GetI32((index + 1) * 4) {
+			.Some(v) => v
+			.None => return .None
+		}
+		.Some(.(start, end))
+	}
+
+	pub fun ValueBytes(self, index: I64) -> ?Slice[U8] {
+		if !self.IsValid(index) {
+			return .None
+		}
+		match self.ValueOffsets(index) {
+			.Some(pair) => {
+				let s = pair.0 as I64
+				let e = pair.1 as I64
+				.Some(self.data.AsSlice()[s..e])
+			}
+			.None => .None
+		}
+	}
+
+	pub fun Value(self, index: I64) -> ?String {
+		match self.ValueBytes(index) {
+			.Some(bs) => .Some(String.FromBytes(bs))
+			.None => .None
+		}
+	}
+
+	pub fun Slice(self, offset: I64, length: I64) -> Utf8Array ! ArrowError {
+		try CheckSliceRange(self.len, offset, length)
+		let offView = try self.offsets.Slice(offset * 4, (length + 1) * 4)
+		let val = try SliceValidity(self.validity, offset, length)
+		.Ok(Utf8Array{
+			offsets: offView
+			data: self.data
+			len: length
+			validity: val
+		})
+	}
+
+	pub fun Equals(self, other: Utf8Array) -> Bool {
+		if self.len != other.len || self.NullCount() != other.NullCount() {
+			return false
+		}
+		var i: I64 = 0
+		for i < self.len {
+			match self.Value(i) {
+				.None => match other.Value(i) {
+					.None => {}
+					.Some(_) => return false
+				}
+				.Some(a) => match other.Value(i) {
+					.None => return false
+					.Some(b) => if a != b {
+						return false
+					}
+				}
+			}
+			i += 1
+		}
+		true
+	}
+}

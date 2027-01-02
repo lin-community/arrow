@@ -1,0 +1,466 @@
+//! Floating-point, temporal, variable-length, and nested Arrow array builders.
+
+import arrow.schema { ArrowError; DataType; Field; IsValidUtf8; TimeUnit }
+import arrow.buffer { BufferBuilder; NullBitmap; NullBitmapBuilder }
+
+// ============================================================================
+// Floating-Point & Temporal Builders
+// ============================================================================
+
+pub struct Float32Builder {
+	values: BufferBuilder
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def Float32Builder {
+	pub fun New() -> Float32Builder {
+		Float32Builder{
+			values: BufferBuilder.New()
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun WithCapacity(cap: I64) -> Float32Builder {
+		Float32Builder{
+			values: BufferBuilder.WithCapacity(cap * 4)
+			validity: NullBitmapBuilder.WithCapacity(cap)
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun Append(var self, v: F32) {
+		self.values.AppendF32(v)
+		self.validity.AppendValid()
+		self.len += 1
+	}
+
+	pub fun AppendNull(var self) {
+		self.values.AppendF32(0.0f32)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun AppendOption(var self, opt: ?F32) {
+		match opt {
+			.Some(v) => self.Append(v)
+			.None => self.AppendNull()
+		}
+	}
+
+	pub fun Finish(self) -> Float32Array {
+		Float32Array{
+			values: self.values.Finish()
+			len: self.len
+			validity: self.validity.Finish()
+		}
+	}
+}
+
+pub struct Float64Builder {
+	values: BufferBuilder
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def Float64Builder {
+	pub fun New() -> Float64Builder {
+		Float64Builder{
+			values: BufferBuilder.New()
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun WithCapacity(cap: I64) -> Float64Builder {
+		Float64Builder{
+			values: BufferBuilder.WithCapacity(cap * 8)
+			validity: NullBitmapBuilder.WithCapacity(cap)
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun Append(var self, v: F64) {
+		self.values.AppendF64(v)
+		self.validity.AppendValid()
+		self.len += 1
+	}
+
+	pub fun AppendNull(var self) {
+		self.values.AppendF64(0.0)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun AppendOption(var self, opt: ?F64) {
+		match opt {
+			.Some(v) => self.Append(v)
+			.None => self.AppendNull()
+		}
+	}
+
+	pub fun AppendSlice(var self, vals: Slice[F64]) {
+		var i: I64 = 0
+		for i < vals.Len() {
+			self.Append(vals[i])
+			i += 1
+		}
+	}
+
+	pub fun Finish(self) -> Float64Array {
+		Float64Array{
+			values: self.values.Finish()
+			len: self.len
+			validity: self.validity.Finish()
+		}
+	}
+}
+
+pub struct Date32Builder {
+	values: BufferBuilder
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def Date32Builder {
+	pub fun New() -> Date32Builder {
+		Date32Builder{
+			values: BufferBuilder.New()
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun WithCapacity(cap: I64) -> Date32Builder {
+		Date32Builder{
+			values: BufferBuilder.WithCapacity(cap * 4)
+			validity: NullBitmapBuilder.WithCapacity(cap)
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun Append(var self, daysSinceEpoch: I32) {
+		self.values.AppendI32(daysSinceEpoch)
+		self.validity.AppendValid()
+		self.len += 1
+	}
+
+	pub fun AppendNull(var self) {
+		self.values.AppendI32(0i32)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun AppendOption(var self, opt: ?I32) {
+		match opt {
+			.Some(v) => self.Append(v)
+			.None => self.AppendNull()
+		}
+	}
+
+	pub fun Finish(self) -> Date32Array {
+		Date32Array{
+			values: self.values.Finish()
+			len: self.len
+			validity: self.validity.Finish()
+		}
+	}
+}
+
+pub struct TimestampBuilder {
+	unit: TimeUnit
+	timezone: ?String
+	values: BufferBuilder
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def TimestampBuilder {
+	pub fun New(unit: TimeUnit, timezone: ?String) -> TimestampBuilder {
+		TimestampBuilder{
+			unit: unit
+			timezone: timezone
+			values: BufferBuilder.New()
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun WithCapacity(unit: TimeUnit, timezone: ?String, cap: I64) -> TimestampBuilder {
+		TimestampBuilder{
+			unit: unit
+			timezone: timezone
+			values: BufferBuilder.WithCapacity(cap * 8)
+			validity: NullBitmapBuilder.WithCapacity(cap)
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun Append(var self, v: I64) {
+		self.values.AppendI64(v)
+		self.validity.AppendValid()
+		self.len += 1
+	}
+
+	pub fun AppendNull(var self) {
+		self.values.AppendI64(0)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun AppendOption(var self, opt: ?I64) {
+		match opt {
+			.Some(v) => self.Append(v)
+			.None => self.AppendNull()
+		}
+	}
+
+	pub fun Finish(self) -> TimestampArray {
+		TimestampArray{
+			unit: self.unit
+			timezone: self.timezone
+			values: self.values.Finish()
+			len: self.len
+			validity: self.validity.Finish()
+		}
+	}
+}
+
+// ============================================================================
+// Variable-Length Binary & UTF-8 Builders
+// ============================================================================
+
+pub struct BinaryBuilder {
+	offsets: BufferBuilder
+	data: BufferBuilder
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def BinaryBuilder {
+	pub fun New() -> BinaryBuilder {
+		let off = BufferBuilder.WithCapacity(16)
+		off.AppendI32(0i32)
+		BinaryBuilder{
+			offsets: off
+			data: BufferBuilder.New()
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun WithCapacity(itemCap: I64, dataCap: I64) -> BinaryBuilder {
+		let off = BufferBuilder.WithCapacity((itemCap + 1) * 4)
+		off.AppendI32(0i32)
+		BinaryBuilder{
+			offsets: off
+			data: BufferBuilder.WithCapacity(dataCap)
+			validity: NullBitmapBuilder.WithCapacity(itemCap)
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun Append(var self, bytes: Slice[U8]) -> Unit ! ArrowError {
+		if self.data.Len() > I32_MAX_I64 - bytes.Len() {
+			return .Err(ArrowError.New(.Overflow, "BinaryArray data buffer exceeds 32-bit offset limit"))
+		}
+		self.data.AppendBytes(bytes)
+		self.offsets.AppendI32(self.data.Len() as I32)
+		self.validity.AppendValid()
+		self.len += 1
+		.Ok(.())
+	}
+
+	pub fun AppendNull(var self) {
+		self.offsets.AppendI32(self.data.Len() as I32)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun Finish(self) -> BinaryArray {
+		BinaryArray{
+			offsets: self.offsets.Finish()
+			data: self.data.Finish()
+			len: self.len
+			validity: self.validity.Finish()
+		}
+	}
+}
+
+pub struct Utf8Builder {
+	offsets: BufferBuilder
+	data: BufferBuilder
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def Utf8Builder {
+	pub fun New() -> Utf8Builder {
+		let off = BufferBuilder.WithCapacity(16)
+		off.AppendI32(0i32)
+		Utf8Builder{
+			offsets: off
+			data: BufferBuilder.New()
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun WithCapacity(itemCap: I64, dataCap: I64) -> Utf8Builder {
+		let off = BufferBuilder.WithCapacity((itemCap + 1) * 4)
+		off.AppendI32(0i32)
+		Utf8Builder{
+			offsets: off
+			data: BufferBuilder.WithCapacity(dataCap)
+			validity: NullBitmapBuilder.WithCapacity(itemCap)
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	pub fun Append(var self, s: String) -> Unit ! ArrowError {
+		let bs = s.Bytes()
+		if !IsValidUtf8(bs) {
+			return .Err(ArrowError.New(.InvalidUtf8, "invalid UTF-8 string"))
+		}
+		if self.data.Len() > I32_MAX_I64 - bs.Len() {
+			return .Err(ArrowError.New(.Overflow, "Utf8Array data buffer exceeds 32-bit offset limit"))
+		}
+		self.data.AppendBytes(bs)
+		self.offsets.AppendI32(self.data.Len() as I32)
+		self.validity.AppendValid()
+		self.len += 1
+		.Ok(.())
+	}
+
+	pub fun AppendNull(var self) {
+		self.offsets.AppendI32(self.data.Len() as I32)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun AppendOption(var self, opt: ?String) -> Unit ! ArrowError {
+		match opt {
+			.Some(s) => self.Append(s)
+			.None => {
+				self.AppendNull()
+				.Ok(.())
+			}
+		}
+	}
+
+	pub fun Finish(self) -> Utf8Array {
+		Utf8Array{
+			offsets: self.offsets.Finish()
+			data: self.data.Finish()
+			len: self.len
+			validity: self.validity.Finish()
+		}
+	}
+}
+
+// ============================================================================
+// Nested Builders: ListBuilder, StructBuilder
+// ============================================================================
+
+/// Builds a `ListArray` by recording list element boundaries over a flattened child array.
+pub struct ListBuilder {
+	itemType: DataType
+	offsets: BufferBuilder
+	chunks: List[ArrowArray]
+	totalValues: I64
+	validity: NullBitmapBuilder
+	len: I64
+}
+
+def ListBuilder {
+	pub fun New(itemType: DataType) -> ListBuilder {
+		let off = BufferBuilder.WithCapacity(16)
+		off.AppendI32(0i32)
+		ListBuilder{
+			itemType: itemType
+			offsets: off
+			chunks: []
+			totalValues: 0
+			validity: NullBitmapBuilder.New()
+			len: 0
+		}
+	}
+
+	pub fun Len(self) -> I64 {
+		self.len
+	}
+
+	/// Appends a non-null list slot whose elements are given by `listValues`.
+	pub fun AppendValues(var self, listValues: ArrowArray) -> Unit ! ArrowError {
+		if listValues.DataType() != self.itemType {
+			return .Err(ArrowError.New(.TypeMismatch, "ListBuilder element array type mismatch"))
+		}
+		if self.totalValues > I32_MAX_I64 - listValues.Len() {
+			return .Err(ArrowError.New(.Overflow, "ListArray child length exceeds 32-bit offset limit"))
+		}
+		self.chunks.Push(listValues)
+		self.totalValues += listValues.Len()
+		self.offsets.AppendI32(self.totalValues as I32)
+		self.validity.AppendValid()
+		self.len += 1
+		.Ok(.())
+	}
+
+	/// Appends a null list slot.
+	pub fun AppendNull(var self) {
+		self.offsets.AppendI32(self.totalValues as I32)
+		self.validity.AppendNull()
+		self.len += 1
+	}
+
+	pub fun Finish(self) -> ListArray ! ArrowError {
+		let child = if self.chunks.Len() == 0 {
+			try EmptyArray(self.itemType)
+		} else {
+			try ConcatArrays(self.chunks.AsSlice())
+		}
+		ListArray.New(self.itemType, self.offsets.Finish(), child, self.len, self.validity.Finish())
+	}
+}
+
+/// Builds a `StructArray` from schema `fields`, child `columns`, and optional parent validity bitmap.
+pub fun BuildStructArray(
+	fields: List[Field],
+	columns: List[ArrowArray],
+	validity: ?NullBitmap,
+) -> StructArray ! ArrowError {
+	let len = if columns.Len() > 0 {
+		columns[0].Len()
+	} else {
+		match validity {
+			.Some(bm) => bm.Len()
+			.None => 0
+		}
+	}
+	StructArray.New(fields, columns, len, validity)
+}

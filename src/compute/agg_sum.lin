@@ -1,0 +1,297 @@
+//! Null-aware count and checked sum aggregation kernels (`CountValid`, `CountNull`, `SumInt64`, `SumUInt64`, `SumFloat64`).
+
+import arrow.schema { ArrowError; DataType }
+import arrow.buffer { NullBitmapBuilder }
+import arrow.array {
+	ArrowArray
+	BinaryBuilder
+	BoolArray
+	BoolBuilder
+	Date32Array
+	Float32Array
+	Float64Array
+	Int16Array
+	Int32Array
+	Int64Array
+	Int8Array
+	ListBuilder
+	NullArray
+	StructArray
+	TimestampArray
+	UInt16Array
+	UInt32Array
+	UInt64Array
+	UInt8Array
+	Utf8Array
+	Utf8Builder
+}
+import arrow.batch { RecordBatch }
+
+// ============================================================================
+// Null-Aware Aggregations (`Count`, `Sum`, `Min`, `Max`, `Mean`)
+// ============================================================================
+
+/// Returns the number of non-null (valid) elements in `array`.
+pub fun CountValid(array: ArrowArray) -> I64 {
+	array.Len() - array.NullCount()
+}
+
+/// Returns the number of null elements in `array`.
+pub fun CountNull(array: ArrowArray) -> I64 {
+	array.NullCount()
+}
+
+const I64_MAX: I64 = 9223372036854775807
+const I64_MIN: I64 = -9223372036854775807 - 1
+const U64_MAX: U64 = 0xFFFFFFFFFFFFFFFFu64
+
+@Inline
+fun CheckedAddI64(acc: I64, v: I64) -> I64 ! ArrowError {
+	if (v > 0 && acc > I64_MAX - v) || (v < 0 && acc < I64_MIN - v) {
+		return .Err(ArrowError.New(.Overflow, "SumInt64 arithmetic overflow"))
+	}
+	.Ok(acc + v)
+}
+
+@Inline
+fun CheckedAddU64(acc: U64, v: U64) -> U64 ! ArrowError {
+	if acc > U64_MAX - v {
+		return .Err(ArrowError.New(.Overflow, "SumUInt64 arithmetic overflow"))
+	}
+	.Ok(acc + v)
+}
+
+/// Null-aware signed integer sum returning `.Ok(.None)` if all elements are null or array is empty.
+/// Returns `.Err(.Overflow)` if signed 64-bit accumulation overflows.
+pub fun SumInt64(array: ArrowArray) -> ?I64 ! ArrowError {
+	let n = array.Len()
+	var sum: I64 = 0
+	var count: I64 = 0
+	match array {
+		.Int8(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum = try CheckedAddI64(sum, v as I64)
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int16(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum = try CheckedAddI64(sum, v as I64)
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int32(a) => return SumI32AsI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n)
+		.Int64(a) => return SumI64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n)
+		_ => return .Err(ArrowError.New(.TypeMismatch, "SumInt64 requires signed integer array"))
+	}
+	if count == 0 {
+		.Ok(.None)
+	} else {
+		.Ok(.Some(sum))
+	}
+}
+
+/// Null-aware unsigned integer sum returning `.Ok(.None)` if all elements are null or array is empty.
+/// Returns `.Err(.Overflow)` if unsigned 64-bit accumulation overflows.
+pub fun SumUInt64(array: ArrowArray) -> ?U64 ! ArrowError {
+	let n = array.Len()
+	var sum: U64 = 0u64
+	var count: I64 = 0
+	match array {
+		.UInt8(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum = try CheckedAddU64(sum, v as U64)
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt16(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum = try CheckedAddU64(sum, v as U64)
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum = try CheckedAddU64(sum, v as U64)
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt64(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum = try CheckedAddU64(sum, v)
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		_ => return .Err(ArrowError.New(.TypeMismatch, "SumUInt64 requires unsigned integer array"))
+	}
+	if count == 0 {
+		.Ok(.None)
+	} else {
+		.Ok(.Some(sum))
+	}
+}
+
+/// Null-aware floating-point sum (supports float and numeric integer arrays).
+pub fun SumFloat64(array: ArrowArray) -> ?F64 ! ArrowError {
+	let n = array.Len()
+	var sum: F64 = 0.0
+	var count: I64 = 0
+	match array {
+		.Float32(a) => return .Ok(SumF32AsF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n))
+		.Float64(a) => return .Ok(SumF64Fast(a.ValuesBuffer().AsSlice(), a.Validity(), n))
+		.Int8(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int16(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.Int64(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt8(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt16(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt32(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		.UInt64(a) => {
+			var i: I64 = 0
+			for i < n {
+				match a.Value(i) {
+					.Some(v) => {
+						sum += v as F64
+						count += 1
+					}
+					.None => {}
+				}
+				i += 1
+			}
+		}
+		_ => return .Err(ArrowError.New(.TypeMismatch, "SumFloat64 requires numeric array"))
+	}
+	if count == 0 {
+		.Ok(.None)
+	} else {
+		.Ok(.Some(sum))
+	}
+}
+
+/// Null-aware signed integer minimum (supports `Int8/16/32/64`, `Date32`, `Timestamp`).
